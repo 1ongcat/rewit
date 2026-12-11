@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 9 {
-		t.Fatalf("expected 9 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 12 {
+		t.Fatalf("expected 12 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -90,5 +90,50 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	}
 	if !r5.Result.IsError {
 		t.Fatalf("expected IsError=true for unknown tool, got %+v", r5.Result)
+	}
+}
+
+func TestServer_PinnedLessonsAndCheckpoint(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_truth_add","arguments":{"summary":"keep seatbelts optional","pin":true,"tags":["sandbox"]}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_checkpoint","arguments":{"note":"post-commit"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_truth_lessons","arguments":{"format":"markdown"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var cpResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &cpResp); err != nil {
+		t.Fatal(err)
+	}
+	if cpResp.Result.IsError || !strings.Contains(cpResp.Result.Content[0].Text, `"lessons_count": 1`) {
+		t.Fatalf("expected lessons_count=1 in checkpoint result, got: %+v", cpResp.Result)
+	}
+
+	var lessonsResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &lessonsResp); err != nil {
+		t.Fatal(err)
+	}
+	if lessonsResp.Result.IsError || !strings.Contains(lessonsResp.Result.Content[0].Text, "keep seatbelts optional") {
+		t.Fatalf("expected pinned lesson in markdown output, got: %+v", lessonsResp.Result)
 	}
 }

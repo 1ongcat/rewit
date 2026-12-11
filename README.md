@@ -1,6 +1,8 @@
 # rewit
 
-> **Causal Epistemic Runtime for Agents** — 給 Agent 用的 Shadow Git ＋ 執行現場 Rewind（APFS COW Zero-Copy + Causal DAG）。
+> **Causal Epistemic Runtime for Agents** — 專注於**兩個 Git Commit 之間**的 Agent 微歷史與執行現場 Rewind（APFS COW Zero-Copy + Causal DAG）。
+
+Git 負責管理「跨 commit」的正式版本，`rewit` 則負責「單次 commit 週期內（`post-commit` baseline → 下一次 `git commit`）」的因果時間線、平行實驗分支（`step` / `rewind` / `fork` / `diff`）與局部樹狀圖（`rewit tree` 預設從最新 `checkpoint` 開始繪製）。當改動收斂並完成 `git commit` 後，可透過 `hooks/post-commit.sh` 自動執行 `rewit checkpoint` 重設基準線並清理 commit 前的過渡快照。
 
 本專案將功能拆分為 5 個正交模組，依序推進（M1 → M5）：
 

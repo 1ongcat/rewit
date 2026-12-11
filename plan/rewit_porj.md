@@ -3,7 +3,12 @@
 > **來源**：抽離並延伸自 `pcp-concept/plan/pcp-ext.md` 之「組合一（`1 + 3 + 5`）」。  
 > **建立日期**：2026-12-11  
 > **專案路徑**：`/Volumes/XG6/rewit`  
-> **核心心智模型**：**「給 Agent 用的 Shadow Git ＋ 執行現場 Rewind（`rewind` + `git` / `re-wit`）」**——借鏡 Git 的 CAS + Merkle DAG + Reachability GC，但不碰工作區原本的 `.git`，而是透過獨立 Shadow Store ＋ APFS COW `clonefile`，將每一步封裝為包含 `(fs_snapshot, tool_io, trace_id, epistemic_claims)` 的因果節點，提供 `step -> rewind -> fork -> diff -> gc` 一級操作。
+> **核心心智模型**：**「兩個 Git Commit 之間的 Agent 微歷史 ＋ 執行現場 Rewind（`rewind` + `git` / `re-wit`）」**——Git 負責管理「跨 commit」的正式版本歷史，`rewit` 則專注於「單次 commit 週期內（上一個 `post-commit` baseline 到下一次 `git commit`）」的因果時間線與工作區暫存演化。透過獨立 Shadow Store（`.rewit`）＋ APFS COW `clonefile`，在不碰觸 `.git` 的前提下將每一步封裝為 `(fs_snapshot, tool_io, trace_id, epistemic_claims)` 因果節點，提供 `step -> rewind -> fork -> diff -> checkpoint/gc` 一級操作。
+
+> **為何收斂於「兩個 Commit 之間」**：
+> - **視覺化可控**：`rewit tree` 預設只繪製最新 `checkpoint`（`post-commit`）之後的步驟與分支（需看全量才加 `-all`），避免長期累積導致圖面過於複雜。
+> - **GC 邊界明確**：每次 `git commit` 都是天然的收斂點，透過 `hooks/post-commit.sh` 執行 `rewit checkpoint` 重釘基準線並釋放 commit 前的過渡快照。
+> - **記憶與分支生命週期直覺**：被 `rewind` 或放棄的 `fork` 自然標記為 `stale` / `superseded`，被採納的改動則透過 `git commit` 固化進長期歷史。
 
 ---
 

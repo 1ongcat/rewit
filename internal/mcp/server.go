@@ -388,7 +388,11 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		if format == "" {
 			format = dag.TreeASCII
 		}
-		rendered, err := dagStore.RenderTree(format)
+		var rootID string
+		if !boolArg(args, "all") {
+			rootID = dagStore.LatestCheckpointID()
+		}
+		rendered, err := dagStore.RenderTreeFrom(format, rootID)
 		if err != nil {
 			return errorResult(err)
 		}
@@ -430,7 +434,96 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		if err != nil {
 			return errorResult(err)
 		}
-		return jsonResult(map[string]any{"step": node, "snapshot": snapInfo, "pruned": pruned})
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		lessonsPath, lessonsCount, err := truthStore.SyncLessonsFile(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		out := map[string]any{
+			"step":          node,
+			"snapshot":      snapInfo,
+			"pruned":        pruned,
+			"lessons_count": lessonsCount,
+		}
+		if lessonsCount > 0 {
+			out["lessons_path"] = lessonsPath
+		}
+		return jsonResult(out)
+
+	case "rewit_truth_add":
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		dagStore, err := dag.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		targetStep := strArg(args, "step_id")
+		var targetSnap, targetBranch string
+		if targetStep == "" {
+			if head, ok := dagStore.Head(); ok {
+				targetStep = head.ID
+				targetSnap = head.SnapshotID
+				targetBranch = head.Branch
+			}
+		} else if n, err := dagStore.Get(targetStep); err == nil {
+			targetSnap = n.SnapshotID
+			targetBranch = n.Branch
+		}
+		claim, err := truthStore.Add(truth.Claim{
+			StepID:       targetStep,
+			SnapshotID:   targetSnap,
+			Branch:       targetBranch,
+			Summary:      strArg(args, "summary"),
+			Pinned:       boolArg(args, "pin"),
+			Tags:         strSliceArg(args, "tags"),
+			SupersedesID: strArg(args, "supersedes"),
+		})
+		if err != nil {
+			return errorResult(err)
+		}
+		if claim.Pinned {
+			if _, _, err := truthStore.SyncLessonsFile(ws); err != nil {
+				return errorResult(err)
+			}
+		}
+		return jsonResult(claim)
+
+	case "rewit_truth_pin":
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		pinned := true
+		if _, hasPinned := args["pinned"]; hasPinned {
+			pinned = boolArg(args, "pinned")
+		}
+		claim, err := truthStore.SetPinned(strArg(args, "id"), pinned)
+		if err != nil {
+			return errorResult(err)
+		}
+		if _, _, err := truthStore.SyncLessonsFile(ws); err != nil {
+			return errorResult(err)
+		}
+		return jsonResult(claim)
+
+	case "rewit_truth_lessons":
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		if strArg(args, "format") == "json" {
+			return jsonResult(truthStore.PinnedClaims())
+		}
+		md := truthStore.FormatLessonsMarkdown()
+		if md == "" {
+			return textResult("(no pinned lessons)\n")
+		}
+		return textResult(md)
 
 	default:
 		return errorResult(fmt.Errorf("unknown tool %q", p.Name))
@@ -487,6 +580,38 @@ func strArg(args map[string]any, key string) string {
 func boolArg(args map[string]any, key string) bool {
 	v, _ := args[key].(bool)
 	return v
+}
+
+func strSliceArg(args map[string]any, key string) []string {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		var out []string
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func textResult(text string) toolResult {
@@ -612,18 +737,59 @@ func toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"workspace": wsProp,
 					"format":    map[string]any{"type": "string", "enum": []string{"ascii", "mermaid"}},
+					"all":       map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			Name:        "rewit_checkpoint",
-			Description: "Create a fresh baseline snapshot and prune older pre-checkpoint snapshots.",
+			Description: "Create a fresh baseline snapshot, prune older pre-checkpoint snapshots, and sync pinned lessons.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"workspace": wsProp,
 					"note":      map[string]any{"type": "string"},
 					"dry_run":   map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			Name:        "rewit_truth_add",
+			Description: "Record an epistemic claim or pinned cross-commit lesson.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"summary"},
+				"properties": map[string]any{
+					"workspace":  wsProp,
+					"summary":    map[string]any{"type": "string"},
+					"step_id":    map[string]any{"type": "string"},
+					"pin":        map[string]any{"type": "boolean"},
+					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"supersedes": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:        "rewit_truth_pin",
+			Description: "Pin or unpin an epistemic claim so it persists across commits and rewinds.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"id"},
+				"properties": map[string]any{
+					"workspace": wsProp,
+					"id":        map[string]any{"type": "string"},
+					"pinned":    map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			Name:        "rewit_truth_lessons",
+			Description: "List active pinned cross-commit lessons in markdown or json format.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": wsProp,
+					"format":    map[string]any{"type": "string", "enum": []string{"markdown", "json"}},
 				},
 			},
 		},

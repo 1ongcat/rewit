@@ -278,16 +278,27 @@ func printSnapshotUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|prune|compress|archive> [flags] [args]")
 }
 
-func parseOptions(raw string) snapshot.Options {
+func splitCSV(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parseOptions(raw string) snapshot.Options {
+	parts := splitCSV(raw)
+	if len(parts) == 0 {
 		return snapshot.Options{}
 	}
-	ignore := make(map[string]bool)
-	for _, part := range strings.Split(raw, ",") {
-		name := strings.TrimSpace(part)
-		if name != "" {
-			ignore[name] = true
-		}
+	ignore := make(map[string]bool, len(parts))
+	for _, name := range parts {
+		ignore[name] = true
 	}
 	return snapshot.Options{Ignore: ignore}
 }
@@ -603,7 +614,7 @@ func resolveNodeRef(store *dag.FileStore, ref string) (dag.StepNode, error) {
 
 func runTruth(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprintln(stdout, "usage: rewit truth <add|list|reconcile|gc> [flags]")
+		fmt.Fprintln(stdout, "usage: rewit truth <add|list|pin|unpin|lessons|reconcile|gc> [flags]")
 		return nil
 	}
 
@@ -611,11 +622,15 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("truth "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
+	idFlag := fs.String("id", "", "claim ID (for pin/unpin)")
 	stepID := fs.String("step", "", "step ID")
 	snapID := fs.String("snapshot", "", "snapshot ID")
 	summary := fs.String("summary", "", "claim summary")
 	supersedes := fs.String("supersedes", "", "older claim ID superseded by this claim")
 	statusFilter := fs.String("status", "", "filter claims by status (active|stale|superseded)")
+	pin := fs.Bool("pin", false, "pin claim so it persists across commits and rewinds")
+	pinnedOnly := fs.Bool("pinned", false, "list only pinned claims")
+	tagsFlag := fs.String("tags", "", "comma-separated tags for claim")
 	headID := fs.String("head", "", "head step ID for reconcile")
 	activeOnly := fs.Bool("active-only", false, "GC snapshots unreachable from active branch")
 	dryRun := fs.Bool("dry-run", false, "report GC candidates without deleting")
@@ -658,24 +673,77 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 			SnapshotID:   targetSnap,
 			Branch:       targetBranch,
 			Summary:      *summary,
+			Pinned:       *pin,
+			Tags:         splitCSV(*tagsFlag),
 			SupersedesID: *supersedes,
 		})
 		if err != nil {
 			return err
 		}
+		if claim.Pinned {
+			if _, _, err := truthStore.SyncLessonsFile(*ws); err != nil {
+				return err
+			}
+		}
 		if *jsonOut {
 			return json.NewEncoder(stdout).Encode(claim)
 		}
-		fmt.Fprintf(stdout, "%s\tstatus=%s\tstep=%s\t%s\n", claim.ID, claim.Status, claim.StepID, claim.Summary)
+		pinLabel := ""
+		if claim.Pinned {
+			pinLabel = "\tpinned=true"
+		}
+		fmt.Fprintf(stdout, "%s\tstatus=%s\tstep=%s%s\t%s\n", claim.ID, claim.Status, claim.StepID, pinLabel, claim.Summary)
+		return nil
+
+	case "pin", "unpin":
+		targetID := *idFlag
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = fs.Arg(0)
+		}
+		if targetID == "" {
+			return fmt.Errorf("rewit truth %s: claim ID is required", sub)
+		}
+		claim, err := truthStore.SetPinned(targetID, sub == "pin")
+		if err != nil {
+			return err
+		}
+		if _, _, err := truthStore.SyncLessonsFile(*ws); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(claim)
+		}
+		fmt.Fprintf(stdout, "%s\tpinned=%v\tstatus=%s\t%s\n", claim.ID, claim.Pinned, claim.Status, claim.Summary)
+		return nil
+
+	case "lessons":
+		pinned := truthStore.PinnedClaims()
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(pinned)
+		}
+		fmt.Fprint(stdout, truthStore.FormatLessonsMarkdown())
 		return nil
 
 	case "list":
 		claims := truthStore.List(truth.ClaimStatus(*statusFilter))
+		if *pinnedOnly {
+			var filtered []truth.Claim
+			for _, c := range claims {
+				if c.Pinned {
+					filtered = append(filtered, c)
+				}
+			}
+			claims = filtered
+		}
 		if *jsonOut {
 			return json.NewEncoder(stdout).Encode(claims)
 		}
 		for _, c := range claims {
-			fmt.Fprintf(stdout, "%s\t[%s]\tstep=%s\t%s\n", c.ID, c.Status, c.StepID, c.Summary)
+			pinTag := ""
+			if c.Pinned {
+				pinTag = "[pinned] "
+			}
+			fmt.Fprintf(stdout, "%s\t[%s]\t%sstep=%s\t%s\n", c.ID, c.Status, pinTag, c.StepID, c.Summary)
 		}
 		return nil
 
@@ -729,6 +797,7 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
 	format := fs.String("format", "ascii", "tree format: ascii | mermaid")
+	all := fs.Bool("all", false, "render full history instead of starting from latest checkpoint")
 	outFile := fs.String("o", "", "optional output file path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -738,7 +807,11 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	rendered, err := dagStore.RenderTree(dag.TreeFormat(*format))
+	var rootID string
+	if !*all {
+		rootID = dagStore.LatestCheckpointID()
+	}
+	rendered, err := dagStore.RenderTreeFrom(dag.TreeFormat(*format), rootID)
 	if err != nil {
 		return err
 	}
@@ -1059,10 +1132,12 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 }
 
 type checkpointResult struct {
-	Step     *dag.StepNode  `json:"step,omitempty"`
-	Snapshot *snapshot.Info `json:"snapshot,omitempty"`
-	Pruned   []string       `json:"pruned,omitempty"`
-	DryRun   bool           `json:"dry_run,omitempty"`
+	Step         *dag.StepNode  `json:"step,omitempty"`
+	Snapshot     *snapshot.Info `json:"snapshot,omitempty"`
+	Pruned       []string       `json:"pruned,omitempty"`
+	LessonsCount int            `json:"lessons_count,omitempty"`
+	LessonsPath  string         `json:"lessons_path,omitempty"`
+	DryRun       bool           `json:"dry_run,omitempty"`
 }
 
 func runCheckpoint(args []string, stdout, stderr io.Writer) error {
@@ -1124,15 +1199,28 @@ func runCheckpoint(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	lessonsPath, lessonsCount, err := truthStore.SyncLessonsFile(*ws)
+	if err != nil {
+		return err
+	}
+
 	res := checkpointResult{
-		Step:     &node,
-		Snapshot: &snapInfo,
-		Pruned:   pruned,
+		Step:         &node,
+		Snapshot:     &snapInfo,
+		Pruned:       pruned,
+		LessonsCount: lessonsCount,
+	}
+	if lessonsCount > 0 {
+		res.LessonsPath = lessonsPath
 	}
 	if *jsonOut {
 		return json.NewEncoder(stdout).Encode(res)
 	}
-	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned))
+	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\tlessons=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned), lessonsCount)
 	return nil
 }
 

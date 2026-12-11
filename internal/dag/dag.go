@@ -321,14 +321,42 @@ const (
 	TreeMermaid TreeFormat = "mermaid"
 )
 
+// LatestCheckpointID returns the ID of the most recent post-commit/checkpoint
+// node, or "" if no checkpoint node exists.
+func (s *FileStore) LatestCheckpointID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for i := len(s.order) - 1; i >= 0; i-- {
+		id := s.order[i]
+		note := s.nodes[id].Note
+		if note == "post-commit" || note == "checkpoint" ||
+			strings.HasPrefix(note, "post-commit:") || strings.HasPrefix(note, "checkpoint:") {
+			return id
+		}
+	}
+	return ""
+}
+
 // RenderTree renders the causal DAG as a pure 7-bit ASCII tree (with a spacing
 // line between steps) or a Mermaid flowchart.
 func (s *FileStore) RenderTree(format TreeFormat) (string, error) {
+	return s.RenderTreeFrom(format, "")
+}
+
+// RenderTreeFrom renders the causal DAG starting from rootID (or all roots when
+// rootID is empty).
+func (s *FileStore) RenderTreeFrom(format TreeFormat, rootID string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if format == "" {
 		format = TreeASCII
+	}
+	if rootID != "" {
+		if _, ok := s.nodes[rootID]; !ok {
+			return "", fmt.Errorf("%w: %s", ErrNotFound, rootID)
+		}
 	}
 
 	headID := s.branches[s.activeBranch]
@@ -337,32 +365,44 @@ func (s *FileStore) RenderTree(format TreeFormat) (string, error) {
 	case TreeASCII:
 		var b strings.Builder
 		var roots []string
-		for _, id := range s.order {
-			if s.nodes[id].ParentID == "" {
-				roots = append(roots, id)
+		if rootID != "" {
+			roots = []string{rootID}
+		} else {
+			for _, id := range s.order {
+				if s.nodes[id].ParentID == "" {
+					roots = append(roots, id)
+				}
 			}
 		}
-		for i, rootID := range roots {
+		for i, rID := range roots {
 			if i > 0 {
 				b.WriteByte('\n')
 			}
-			s.renderASCIINode(&b, rootID, "", true, true, headID)
+			s.renderASCIINode(&b, rID, "", true, true, headID)
 		}
 		return b.String(), nil
 
 	case TreeMermaid:
 		var b strings.Builder
 		b.WriteString("flowchart TD\n")
+		var include map[string]bool
+		if rootID != "" {
+			include = s.subtreeSetLocked(rootID)
+		}
+		headIncluded := headID != "" && (include == nil || include[headID])
 		for _, id := range s.order {
+			if include != nil && !include[id] {
+				continue
+			}
 			n := s.nodes[id]
 			label := formatNodeLabel(n, id == headID)
 			label = strings.ReplaceAll(label, `"`, `'`)
 			fmt.Fprintf(&b, "  %s[\"%s\"]\n", id, label)
-			if n.ParentID != "" {
+			if n.ParentID != "" && id != rootID && (include == nil || include[n.ParentID]) {
 				fmt.Fprintf(&b, "  %s --> %s\n", n.ParentID, id)
 			}
 		}
-		if headID != "" {
+		if headIncluded {
 			fmt.Fprintf(&b, "  style %s stroke-width:3px\n", headID)
 		}
 		return b.String(), nil
@@ -370,6 +410,22 @@ func (s *FileStore) RenderTree(format TreeFormat) (string, error) {
 	default:
 		return "", fmt.Errorf("dag: unsupported tree format %q (use ascii or mermaid)", format)
 	}
+}
+
+func (s *FileStore) subtreeSetLocked(rootID string) map[string]bool {
+	set := map[string]bool{rootID: true}
+	queue := []string{rootID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, kid := range s.children[cur] {
+			if !set[kid] {
+				set[kid] = true
+				queue = append(queue, kid)
+			}
+		}
+	}
+	return set
 }
 
 func (s *FileStore) renderASCIINode(b *strings.Builder, id, prefix string, isRoot, isLast bool, headID string) {

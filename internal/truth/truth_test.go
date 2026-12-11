@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"rewit/internal/dag"
@@ -147,5 +148,108 @@ func TestTruth_GCWithArchiveAndDryRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(archiveDir, "snap_2.aar")); err != nil {
 		t.Fatalf("expected archived snap_2.aar: %v", err)
+	}
+}
+
+func TestFileStore_PinnedLessonsSurviveReconcileAndSync(t *testing.T) {
+	ws := t.TempDir()
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := dagStore.AppendNode(dag.StepNode{ID: "step_1", SnapshotID: "snap_1", Note: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sExp, err := dagStore.Fork(s1.ID, "exp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedClaim, err := store.Add(Claim{
+		ID:      "claim_pinned",
+		StepID:  sExp.ID,
+		Summary: "APFS clonefile requires same volume",
+		Pinned:  true,
+		Tags:    []string{"apfs", "gotcha"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedClaim, err := store.Add(Claim{
+		ID:      "claim_temp",
+		StepID:  sExp.ID,
+		Summary: "temporary branch observation",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := store.Reconcile(dagStore, s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Active != 1 || rep.Stale != 1 {
+		t.Fatalf("unexpected reconcile report: %+v", rep)
+	}
+
+	gotPinned, err := store.Get(pinnedClaim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPinned.Status != ClaimActive || !gotPinned.Pinned {
+		t.Fatalf("pinned claim should remain active, got %+v", gotPinned)
+	}
+	gotUnpinned, err := store.Get(unpinnedClaim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotUnpinned.Status != ClaimStale {
+		t.Fatalf("unpinned off-branch claim should be stale, got %+v", gotUnpinned)
+	}
+
+	// Sync lessons.md and verify content.
+	lessonsPath, count, err := store.SyncLessonsFile(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 pinned lesson, got %d", count)
+	}
+	mdBytes, err := os.ReadFile(lessonsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), "APFS clonefile requires same volume") || !strings.Contains(string(mdBytes), "apfs, gotcha") {
+		t.Fatalf("unexpected lessons.md:\n%s", string(mdBytes))
+	}
+
+	// Pinning a stale claim reactivates it; unpinning all removes lessons.md.
+	reactivated, err := store.SetPinned(unpinnedClaim.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reactivated.Status != ClaimActive || !reactivated.Pinned {
+		t.Fatalf("expected reactivated pinned claim, got %+v", reactivated)
+	}
+	if _, err := store.SetPinned(pinnedClaim.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetPinned(unpinnedClaim.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	_, count, err = store.SyncLessonsFile(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 pinned lessons after unpinning all, got %d", count)
+	}
+	if _, err := os.Stat(lessonsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected lessons.md to be removed when empty, got: %v", err)
 	}
 }

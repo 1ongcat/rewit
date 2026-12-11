@@ -204,3 +204,40 @@ func TestFileStore_RenderTree(t *testing.T) {
 		t.Fatalf("unexpected mermaid output:\n%s", mermaid)
 	}
 }
+
+func TestFileStore_RenderTreeFromCheckpoint(t *testing.T) {
+	store, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "old1", SnapshotID: "snap_old1", Note: "before commit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "cp1", SnapshotID: "snap_cp1", Note: "post-commit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "cur1", SnapshotID: "snap_cur1", Note: "after commit"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cpID := store.LatestCheckpointID()
+	if cpID != "cp1" {
+		t.Fatalf("LatestCheckpointID() = %q, want cp1", cpID)
+	}
+
+	ascii, err := store.RenderTreeFrom(TreeASCII, cpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ascii, "old1") || !strings.Contains(ascii, "cp1") || !strings.Contains(ascii, "cur1") {
+		t.Fatalf("expected tree rooted at cp1 without old1:\n%s", ascii)
+	}
+
+	mermaid, err := store.RenderTreeFrom(TreeMermaid, cpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mermaid, "old1") || !strings.Contains(mermaid, "cp1 --> cur1") {
+		t.Fatalf("expected mermaid rooted at cp1 without old1:\n%s", mermaid)
+	}
+}

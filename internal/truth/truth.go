@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	storeDirName   = ".rewit"
-	claimsFileName = "claims.jsonl"
+	storeDirName    = ".rewit"
+	claimsFileName  = "claims.jsonl"
+	lessonsFileName = "lessons.md"
 )
 
 // ErrNotFound is returned when a requested claim ID does not exist.
@@ -43,6 +44,8 @@ type Claim struct {
 	Branch       string      `json:"branch,omitempty"`
 	Summary      string      `json:"summary"`
 	Status       ClaimStatus `json:"status"`
+	Pinned       bool        `json:"pinned,omitempty"`
+	Tags         []string    `json:"tags,omitempty"`
 	SupersedesID string      `json:"supersedes_id,omitempty"`
 	Reason       string      `json:"reason,omitempty"`
 	CreatedAt    time.Time   `json:"created_at,omitempty"`
@@ -106,7 +109,7 @@ func (s *FileStore) Add(c Claim) (Claim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if c.StepID == "" {
+	if c.StepID == "" && !c.Pinned {
 		return Claim{}, errors.New("truth: step_id must be non-empty")
 	}
 	if strings.TrimSpace(c.Summary) == "" {
@@ -166,6 +169,95 @@ func (s *FileStore) List(status ClaimStatus) []Claim {
 		out = append(out, c)
 	}
 	return out
+}
+
+// SetPinned updates the pinned flag on a claim. Pinning a stale claim
+// reactivates it so it persists across commits, rewinds, and branch switches.
+func (s *FileStore) SetPinned(id string, pinned bool) (Claim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, ok := s.claims[id]
+	if !ok {
+		return Claim{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	c.Pinned = pinned
+	if pinned && c.Status == ClaimStale {
+		c.Status = ClaimActive
+		c.Reason = "pinned lesson"
+	}
+	c.UpdatedAt = time.Now().UTC()
+
+	if err := s.writeRecord(c); err != nil {
+		return Claim{}, err
+	}
+	s.applyRecord(c)
+	return c, nil
+}
+
+// PinnedClaims returns active pinned claims in creation order.
+func (s *FileStore) PinnedClaims() []Claim {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out []Claim
+	for _, id := range s.order {
+		c := s.claims[id]
+		if c.Pinned && c.Status == ClaimActive {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// FormatLessonsMarkdown renders active pinned claims as a concise Markdown list
+// suitable for cross-commit agent context.
+func (s *FileStore) FormatLessonsMarkdown() string {
+	pinned := s.PinnedClaims()
+	if len(pinned) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# rewit Lessons\n\n")
+	for _, c := range pinned {
+		fmt.Fprintf(&b, "- **[%s]** %s", c.ID, c.Summary)
+		if len(c.Tags) > 0 {
+			fmt.Fprintf(&b, " _(tags: %s)_", strings.Join(c.Tags, ", "))
+		}
+		if c.StepID != "" {
+			fmt.Fprintf(&b, " _(step: %s)_", c.StepID)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// SyncLessonsFile writes active pinned lessons to <workspaceRoot>/.rewit/lessons.md
+// (or removes the file if there are no active pinned lessons).
+func (s *FileStore) SyncLessonsFile(workspaceRoot string) (string, int, error) {
+	if workspaceRoot == "" {
+		return "", 0, errors.New("truth: workspaceRoot must be non-empty")
+	}
+	absRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return "", 0, fmt.Errorf("truth: resolve workspace root: %w", err)
+	}
+	lessonsPath := filepath.Join(absRoot, storeDirName, lessonsFileName)
+	pinned := s.PinnedClaims()
+	if len(pinned) == 0 {
+		if err := os.Remove(lessonsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", 0, fmt.Errorf("truth: remove lessons file: %w", err)
+		}
+		return lessonsPath, 0, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(lessonsPath), 0o755); err != nil {
+		return "", 0, fmt.Errorf("truth: create lessons dir: %w", err)
+	}
+	content := s.FormatLessonsMarkdown()
+	if err := os.WriteFile(lessonsPath, []byte(content), 0o644); err != nil {
+		return "", 0, fmt.Errorf("truth: write lessons file: %w", err)
+	}
+	return lessonsPath, len(pinned), nil
 }
 
 // UpdateStatus appends an updated claim status record to claims.jsonl.
@@ -231,7 +323,7 @@ func (s *FileStore) Reconcile(dagStore *dag.FileStore, activeHeadID string) (Rec
 	for _, id := range s.order {
 		c := s.claims[id]
 		if !activeSteps[c.StepID] {
-			if c.Status == ClaimActive {
+			if c.Status == ClaimActive && !c.Pinned {
 				updated, err := s.updateStatusLocked(id, ClaimStale, "off active causal timeline")
 				if err != nil {
 					return ReconcileReport{}, err

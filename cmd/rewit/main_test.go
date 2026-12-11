@@ -620,3 +620,61 @@ func TestCLI_TryWorkflow(t *testing.T) {
 		t.Fatalf("expected out.txt=yes after promote, got %q", got)
 	}
 }
+
+func TestCLI_PinnedLessonsAndCheckpoint(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "work.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "wip"}, &out, &errBuf); err != nil {
+		t.Fatalf("step failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{
+		"truth", "add", "-C", ws, "-pin", "-tags", "macos,apfs",
+		"-summary", "never mix volumes on clonefile", "-json",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("truth add -pin failed: %v (%s)", err, errBuf.String())
+	}
+	var added struct {
+		ID     string `json:"id"`
+		Pinned bool   `json:"pinned"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &added); err != nil {
+		t.Fatalf("decode truth add json: %v", err)
+	}
+	if !added.Pinned || added.ID == "" {
+		t.Fatalf("expected pinned claim, got %+v", added)
+	}
+
+	out.Reset()
+	if err := run([]string{"checkpoint", "-C", ws, "-note", "post-commit", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("checkpoint failed: %v (%s)", err, errBuf.String())
+	}
+	var cpRes checkpointResult
+	if err := json.Unmarshal(out.Bytes(), &cpRes); err != nil {
+		t.Fatalf("decode checkpoint json: %v", err)
+	}
+	if cpRes.LessonsCount != 1 || cpRes.LessonsPath == "" {
+		t.Fatalf("expected lessons_count=1 and lessons_path set, got %+v", cpRes)
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "lessons", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("truth lessons failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "never mix volumes on clonefile") {
+		t.Fatalf("expected lesson in output, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "unpin", "-C", ws, added.ID}, &out, &errBuf); err != nil {
+		t.Fatalf("truth unpin failed: %v", err)
+	}
+	if _, err := os.Stat(cpRes.LessonsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected lessons.md removed after unpin, got: %v", err)
+	}
+}
