@@ -17,6 +17,7 @@ import (
 	"rewit/internal/mcp"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/telemetry"
 	"rewit/internal/truth"
 )
 
@@ -67,6 +68,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runApply(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
+	case "trace":
+		return runTrace(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -82,7 +85,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, try, hook, mcp, version)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, summarize, apply, status, trace, checkpoint, try, hook, mcp, version)", args[0])
 	}
 }
 
@@ -101,6 +104,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  checkpoint  create a fresh baseline snapshot and prune older snapshots")
 	fmt.Fprintln(w, "  try         run parallel counterfactual experiments on forked APFS worktrees")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
+	fmt.Fprintln(w, "  trace       correlate causal steps with agy-pcp token/cache telemetry")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
 	fmt.Fprintln(w, "  mcp         run pure-Go stdio MCP JSON-RPC 2.0 server")
@@ -635,6 +639,79 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func runTrace(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	branch := fs.String("branch", "", "branch name (defaults to active branch)")
+	stepID := fs.String("step", "", "single step ID to inspect")
+	all := fs.Bool("all", false, "include all steps across history (ignore checkpoint boundary)")
+	logPath := fs.String("log", "", "path to agy-pcp telemetry.jsonl (defaults to AGY_PCP_TELEMETRY_LOG or ~/.local/state/agy-pcp/telemetry/telemetry.jsonl)")
+	matchBranch := fs.Bool("match-git-branch", true, "filter window-matched telemetry records by step git_branch")
+	includeRecs := fs.Bool("records", false, "include raw telemetry records in JSON output")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	var nodes []dag.StepNode
+	if *stepID != "" {
+		n, err := dagStore.Get(*stepID)
+		if err != nil {
+			return err
+		}
+		nodes = []dag.StepNode{n}
+	} else {
+		targetBranch := *branch
+		if *all {
+			targetBranch = ""
+		} else if targetBranch == "" {
+			_, active := dagStore.Branches()
+			targetBranch = active
+		}
+		nodes, err = dagStore.Log(targetBranch)
+		if err != nil {
+			return err
+		}
+		if !*all {
+			if cpID := dagStore.LatestCheckpointID(); cpID != "" {
+				for i, n := range nodes {
+					if n.ID == cpID {
+						nodes = nodes[i:]
+						break
+					}
+				}
+			}
+		}
+	}
+
+	resolvedLog := strings.TrimSpace(*logPath)
+	if resolvedLog == "" {
+		resolvedLog = telemetry.DefaultLogPath()
+	}
+	records, err := telemetry.Load(resolvedLog)
+	if err != nil {
+		return err
+	}
+
+	rep := telemetry.CorrelateSteps(nodes, records, telemetry.CorrelateOptions{
+		IncludeRecords: *includeRecs,
+		MatchGitBranch: *matchBranch,
+	})
+	rep.LogPath = resolvedLog
+
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(rep)
+	}
+	fmt.Fprint(stdout, telemetry.FormatText(rep))
+	return nil
+}
+
 func runReplay(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		fmt.Fprintln(stdout, "usage: rewit replay <record|stub|list> [flags] [-- command...]")
@@ -811,6 +888,7 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 	pin := fs.Bool("pin", false, "pin claim so it persists across commits and rewinds")
 	pinnedOnly := fs.Bool("pinned", false, "list only pinned claims")
 	tagsFlag := fs.String("tags", "", "comma-separated tags for claim")
+	evidenceFlag := fs.String("evidence", "", "comma-separated workspace-relative file paths backing this claim")
 	headID := fs.String("head", "", "head step ID for reconcile")
 	activeOnly := fs.Bool("active-only", false, "GC snapshots unreachable from active branch")
 	dryRun := fs.Bool("dry-run", false, "report GC candidates without deleting")
@@ -848,6 +926,17 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 			}
 			targetBranch = n.Branch
 		}
+		var evidence []truth.FileEvidence
+		if evPaths := splitCSV(*evidenceFlag); len(evPaths) > 0 {
+			snapStore, err := snapshot.NewStore(*ws)
+			if err != nil {
+				return err
+			}
+			evidence, err = truth.CaptureEvidence(snapStore, targetSnap, evPaths)
+			if err != nil {
+				return err
+			}
+		}
 		claim, err := truthStore.Add(truth.Claim{
 			StepID:       targetStep,
 			SnapshotID:   targetSnap,
@@ -855,6 +944,7 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 			Summary:      *summary,
 			Pinned:       *pin,
 			Tags:         splitCSV(*tagsFlag),
+			Evidence:     evidence,
 			SupersedesID: *supersedes,
 		})
 		if err != nil {
@@ -923,7 +1013,15 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 			if c.Pinned {
 				pinTag = "[pinned] "
 			}
-			fmt.Fprintf(stdout, "%s\t[%s]\t%sstep=%s\t%s\n", c.ID, c.Status, pinTag, c.StepID, c.Summary)
+			evTag := ""
+			if len(c.Evidence) > 0 {
+				paths := make([]string, len(c.Evidence))
+				for i, e := range c.Evidence {
+					paths[i] = e.Path
+				}
+				evTag = fmt.Sprintf("\tevidence=%s", strings.Join(paths, ","))
+			}
+			fmt.Fprintf(stdout, "%s\t[%s]\t%sstep=%s%s\t%s\n", c.ID, c.Status, pinTag, c.StepID, evTag, c.Summary)
 		}
 		return nil
 
@@ -932,15 +1030,19 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		rep, err := truthStore.Reconcile(dagStore, *headID)
+		snapStore, err := snapshot.NewStore(*ws)
+		if err != nil {
+			return err
+		}
+		rep, err := truthStore.ReconcileWithSnapshots(dagStore, snapStore, *headID)
 		if err != nil {
 			return err
 		}
 		if *jsonOut {
 			return json.NewEncoder(stdout).Encode(rep)
 		}
-		fmt.Fprintf(stdout, "reconciled head=%s active=%d stale=%d superseded=%d\n",
-			rep.HeadID, rep.Active, rep.Stale, rep.Superseded)
+		fmt.Fprintf(stdout, "reconciled head=%s active=%d stale=%d superseded=%d drifted=%d\n",
+			rep.HeadID, rep.Active, rep.Stale, rep.Superseded, len(rep.DriftedPaths))
 		return nil
 
 	case "gc":

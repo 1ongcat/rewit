@@ -16,6 +16,7 @@ import (
 	"rewit/internal/matrix"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/telemetry"
 	"rewit/internal/truth"
 )
 
@@ -626,6 +627,17 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			targetSnap = n.SnapshotID
 			targetBranch = n.Branch
 		}
+		var evidence []truth.FileEvidence
+		if evPaths := strSliceArg(args, "evidence"); len(evPaths) > 0 {
+			snapStore, err := snapshot.NewStore(ws)
+			if err != nil {
+				return errorResult(err)
+			}
+			evidence, err = truth.CaptureEvidence(snapStore, targetSnap, evPaths)
+			if err != nil {
+				return errorResult(err)
+			}
+		}
 		claim, err := truthStore.Add(truth.Claim{
 			StepID:       targetStep,
 			SnapshotID:   targetSnap,
@@ -633,6 +645,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			Summary:      strArg(args, "summary"),
 			Pinned:       boolArg(args, "pin"),
 			Tags:         strSliceArg(args, "tags"),
+			Evidence:     evidence,
 			SupersedesID: strArg(args, "supersedes"),
 		})
 		if err != nil {
@@ -676,6 +689,76 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			return textResult("(no pinned lessons)\n")
 		}
 		return textResult(md)
+
+	case "rewit_truth_reconcile":
+		snapStore, dagStore, err := openSnapAndDAG(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		rep, err := truthStore.ReconcileWithSnapshots(dagStore, snapStore, strArg(args, "head_id"))
+		if err != nil {
+			return errorResult(err)
+		}
+		return jsonResult(rep)
+
+	case "rewit_trace":
+		dagStore, err := dag.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		var nodes []dag.StepNode
+		if sid := strArg(args, "step_id"); sid != "" {
+			n, err := dagStore.Get(sid)
+			if err != nil {
+				return errorResult(err)
+			}
+			nodes = []dag.StepNode{n}
+		} else {
+			all := boolArg(args, "all")
+			targetBranch := strArg(args, "branch")
+			if all {
+				targetBranch = ""
+			} else if targetBranch == "" {
+				_, active := dagStore.Branches()
+				targetBranch = active
+			}
+			nodes, err = dagStore.Log(targetBranch)
+			if err != nil {
+				return errorResult(err)
+			}
+			if !all {
+				if cpID := dagStore.LatestCheckpointID(); cpID != "" {
+					for i, n := range nodes {
+						if n.ID == cpID {
+							nodes = nodes[i:]
+							break
+						}
+					}
+				}
+			}
+		}
+		resolvedLog := strArg(args, "log_path")
+		if resolvedLog == "" {
+			resolvedLog = telemetry.DefaultLogPath()
+		}
+		records, err := telemetry.Load(resolvedLog)
+		if err != nil {
+			return errorResult(err)
+		}
+		matchBranch := true
+		if _, has := args["match_git_branch"]; has {
+			matchBranch = boolArg(args, "match_git_branch")
+		}
+		rep := telemetry.CorrelateSteps(nodes, records, telemetry.CorrelateOptions{
+			IncludeRecords: boolArg(args, "include_records"),
+			MatchGitBranch: matchBranch,
+		})
+		rep.LogPath = resolvedLog
+		return jsonResult(rep)
 
 	default:
 		return errorResult(fmt.Errorf("unknown tool %q", p.Name))
@@ -974,6 +1057,7 @@ func toolDefinitions() []toolDef {
 					"step_id":    map[string]any{"type": "string"},
 					"pin":        map[string]any{"type": "boolean"},
 					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"evidence":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths whose content hashes back this claim"},
 					"supersedes": map[string]any{"type": "string"},
 				},
 			},
@@ -999,6 +1083,17 @@ func toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"workspace": wsProp,
 					"format":    map[string]any{"type": "string", "enum": []string{"markdown", "json"}},
+				},
+			},
+		},
+		{
+			Name:        "rewit_truth_reconcile",
+			Description: "Reconcile epistemic claims against the active causal timeline and file-level evidence hashes.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": wsProp,
+					"head_id":   map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -1041,6 +1136,22 @@ func toolDefinitions() []toolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"workspace": wsProp,
+				},
+			},
+		},
+		{
+			Name:        "rewit_trace",
+			Description: "Correlate causal steps with read-only agy-pcp telemetry (token usage, LCP cache hit ratio, stability, and prefix divergence causes).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace":        wsProp,
+					"branch":           map[string]any{"type": "string"},
+					"step_id":          map[string]any{"type": "string"},
+					"all":              map[string]any{"type": "boolean"},
+					"log_path":         map[string]any{"type": "string"},
+					"match_git_branch": map[string]any{"type": "boolean"},
+					"include_records":  map[string]any{"type": "boolean"},
 				},
 			},
 		},

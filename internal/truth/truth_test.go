@@ -253,3 +253,122 @@ func TestFileStore_PinnedLessonsSurviveReconcileAndSync(t *testing.T) {
 		t.Fatalf("expected lessons.md to be removed when empty, got: %v", err)
 	}
 }
+
+func TestTruth_EvidenceDriftInvalidation(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte("package auth\nfunc Verify() bool { return true }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "config.go"), []byte("package auth\nconst Timeout = 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truthStore, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: capture baseline snapshot.
+	snap1, err := snapStore.Create("snap_1", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := dagStore.AppendNode(dag.StepNode{ID: "s1", SnapshotID: snap1.ID, Note: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject path traversal.
+	if _, err := CaptureEvidence(snapStore, snap1.ID, []string{"../outside.txt"}); err == nil {
+		t.Fatal("expected error for path traversal evidence")
+	}
+
+	evAuth, err := CaptureEvidence(snapStore, snap1.ID, []string{"./auth.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evConfig, err := CaptureEvidence(snapStore, snap1.ID, []string{"config.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evMissing, err := CaptureEvidence(snapStore, snap1.ID, []string{"override.env"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evMissing) != 1 || !evMissing[0].Missing {
+		t.Fatalf("expected missing evidence for override.env, got %+v", evMissing)
+	}
+
+	// Add four claims on s1:
+	// - cAuth: bound to auth.go (will be modified in s2 -> should become stale)
+	// - cConfig: bound to config.go (untouched in s2 -> should stay active)
+	// - cMissing: bound to absent override.env (created in s2 -> should become stale)
+	// - cPinned: pinned claim bound to auth.go (should survive drift)
+	if _, err := truthStore.Add(Claim{ID: "cAuth", StepID: s1.ID, SnapshotID: snap1.ID, Summary: "auth verified", Evidence: evAuth}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := truthStore.Add(Claim{ID: "cConfig", StepID: s1.ID, SnapshotID: snap1.ID, Summary: "timeout is 5s", Evidence: evConfig}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := truthStore.Add(Claim{ID: "cMissing", StepID: s1.ID, SnapshotID: snap1.ID, Summary: "no override.env present", Evidence: evMissing}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := truthStore.Add(Claim{ID: "cPinned", StepID: s1.ID, SnapshotID: snap1.ID, Summary: "pinned auth invariant", Pinned: true, Evidence: evAuth}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2 on SAME branch: modify auth.go and create override.env, leave config.go untouched.
+	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte("package auth\nfunc Verify() bool { return false }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "override.env"), []byte("DEBUG=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := snapStore.Create("snap_2", snapshot.Options{ParentID: snap1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := dagStore.AppendNode(dag.StepNode{ID: "s2", SnapshotID: snap2.ID, Note: "modify auth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := truthStore.ReconcileWithSnapshots(dagStore, snapStore, s2.ID)
+	if err != nil {
+		t.Fatalf("ReconcileWithSnapshots failed: %v", err)
+	}
+	if rep.Active != 2 || rep.Stale != 2 || rep.Superseded != 0 {
+		t.Fatalf("unexpected reconcile report: %+v", rep)
+	}
+	if len(rep.DriftedPaths["cAuth"]) != 1 || rep.DriftedPaths["cAuth"][0] != "auth.go" {
+		t.Fatalf("expected cAuth drift on auth.go, got %+v", rep.DriftedPaths)
+	}
+	if len(rep.DriftedPaths["cMissing"]) != 1 || rep.DriftedPaths["cMissing"][0] != "override.env" {
+		t.Fatalf("expected cMissing drift on override.env, got %+v", rep.DriftedPaths)
+	}
+
+	cAuth, _ := truthStore.Get("cAuth")
+	cConfig, _ := truthStore.Get("cConfig")
+	cMissing, _ := truthStore.Get("cMissing")
+	cPinned, _ := truthStore.Get("cPinned")
+	if cAuth.Status != ClaimStale || !strings.Contains(cAuth.Reason, "auth.go") {
+		t.Fatalf("expected cAuth stale with reason mentioning auth.go, got %+v", cAuth)
+	}
+	if cConfig.Status != ClaimActive {
+		t.Fatalf("expected cConfig active, got %+v", cConfig)
+	}
+	if cMissing.Status != ClaimStale || !strings.Contains(cMissing.Reason, "override.env") {
+		t.Fatalf("expected cMissing stale with reason mentioning override.env, got %+v", cMissing)
+	}
+	if cPinned.Status != ClaimActive {
+		t.Fatalf("expected pinned claim to stay active, got %+v", cPinned)
+	}
+}

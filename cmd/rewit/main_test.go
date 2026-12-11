@@ -929,3 +929,67 @@ func TestCLI_DecisionsWorkflow(t *testing.T) {
 		t.Fatalf("unexpected handoff output:\n%s", out.String())
 	}
 }
+
+func TestCLI_TruthEvidenceAndTrace(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "api.go")
+	if err := os.WriteFile(f, []byte("package api\nconst V = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-trace", "pcp:sess-1#1", "-note", "v1"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v (%s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "add", "-C", ws, "-evidence", "api.go", "-summary", "V is 1", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth add failed: %v (%s)", err, errBuf.String())
+	}
+	var added truth.Claim
+	if err := json.Unmarshal(out.Bytes(), &added); err != nil {
+		t.Fatalf("decode claim: %v", err)
+	}
+	if len(added.Evidence) != 1 || added.Evidence[0].Path != "api.go" || added.Evidence[0].SHA256 == "" {
+		t.Fatalf("unexpected evidence on claim: %+v", added.Evidence)
+	}
+
+	// Modify api.go and take step 2 on the same branch.
+	if err := os.WriteFile(f, []byte("package api\nconst V = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-trace", "pcp:sess-1#2", "-note", "v2"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v (%s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "reconcile", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth reconcile failed: %v (%s)", err, errBuf.String())
+	}
+	var recRep truth.ReconcileReport
+	if err := json.Unmarshal(out.Bytes(), &recRep); err != nil {
+		t.Fatalf("decode reconcile: %v", err)
+	}
+	if recRep.Stale != 1 || len(recRep.DriftedPaths[added.ID]) != 1 || recRep.DriftedPaths[added.ID][0] != "api.go" {
+		t.Fatalf("expected api.go drift stale claim, got: %+v", recRep)
+	}
+
+	// Test rewit trace against synthetic agy-pcp telemetry JSONL.
+	telPath := filepath.Join(t.TempDir(), "telemetry.jsonl")
+	telData := strings.Join([]string{
+		`{"timestamp":"2026-12-11T10:00:00Z","session_id":"sess-1","turn":1,"model":"gemini-4-neon-medium","cache_hit_ratio":0.5,"stability_ratio":0.95,"usage":{"prompt_token_count":1000,"cached_content_token_count":500,"candidates_token_count":100,"thoughts_token_count":20,"total_token_count":1120}}`,
+		`{"timestamp":"2026-12-11T10:01:00Z","session_id":"sess-1","turn":2,"model":"gemini-4-neon-medium","cache_hit_ratio":0.9,"stability_ratio":0.99,"divergence_cause":"prefix_drift","usage":{"prompt_token_count":2000,"cached_content_token_count":1800,"candidates_token_count":200,"thoughts_token_count":50,"total_token_count":2250}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(telPath, []byte(telData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"trace", "-C", ws, "-log", telPath}, &out, &errBuf); err != nil {
+		t.Fatalf("trace failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "turns=2") || !strings.Contains(out.String(), "prefix_drift=1") {
+		t.Fatalf("unexpected trace output:\n%s", out.String())
+	}
+}

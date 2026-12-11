@@ -141,7 +141,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		winner.Promoted = true
 		rep.PromotedBranch = winner.Branch
 		if opts.TruthStore != nil {
-			recRep, err := opts.TruthStore.Reconcile(opts.DAGStore, winner.Step.ID)
+			recRep, err := opts.TruthStore.ReconcileWithSnapshots(opts.DAGStore, opts.SnapStore, winner.Step.ID)
 			if err != nil {
 				return rep, fmt.Errorf("matrix: reconcile truth: %w", err)
 			}

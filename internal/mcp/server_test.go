@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 15 {
-		t.Fatalf("expected 15 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 17 {
+		t.Fatalf("expected 17 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -100,7 +100,7 @@ func TestServer_PinnedLessonsAndCheckpoint(t *testing.T) {
 	}
 
 	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s1"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s1","trace_id":"pcp:s-mcp#1"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_truth_add","arguments":{"summary":"keep seatbelts optional","pin":true,"tags":["sandbox"]}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_checkpoint","arguments":{"note":"post-commit"}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_truth_lessons","arguments":{"format":"markdown"}}}`,
@@ -358,5 +358,77 @@ func TestServer_DecisionsEndToEnd(t *testing.T) {
 		!strings.Contains(sumResp.Result.Content[0].Text, "Decisions:") ||
 		!strings.Contains(sumResp.Result.Content[0].Text, "JSONL oplog") {
 		t.Fatalf("unexpected rewit_summarize output: %+v", sumResp.Result)
+	}
+}
+
+func TestServer_TruthEvidenceAndTrace(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "svc.go")
+	if err := os.WriteFile(f, []byte("package svc\nconst OK = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{WorkspaceRoot: ws, Version: "test"}
+	var out bytes.Buffer
+	reqs1 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s1","trace_id":"pcp:s-mcp#1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_truth_add","arguments":{"summary":"OK is true","evidence":["svc.go"]}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs1), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(f, []byte("package svc\nconst OK = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	telPath := filepath.Join(t.TempDir(), "telemetry.jsonl")
+	if err := os.WriteFile(telPath, []byte(`{"timestamp":"2026-12-11T10:00:00Z","session_id":"s-mcp","turn":1,"model":"gemini-4-neon-medium","cache_hit_ratio":0.8,"stability_ratio":0.99,"usage":{"prompt_token_count":1000,"cached_content_token_count":800,"candidates_token_count":100,"thoughts_token_count":10,"total_token_count":1110}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	traceReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "rewit_trace",
+			"arguments": map[string]any{
+				"log_path": telPath,
+			},
+		},
+	})
+	reqs2 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s2"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_truth_reconcile","arguments":{}}}`,
+		string(traceReq),
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs2), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+
+	var recResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &recResp); err != nil {
+		t.Fatal(err)
+	}
+	if recResp.Result.IsError || !strings.Contains(recResp.Result.Content[0].Text, `"svc.go"`) {
+		t.Fatalf("unexpected rewit_truth_reconcile output: %+v", recResp.Result)
+	}
+
+	var traceResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &traceResp); err != nil {
+		t.Fatal(err)
+	}
+	if traceResp.Result.IsError || !strings.Contains(traceResp.Result.Content[0].Text, `"turns": 1`) {
+		t.Fatalf("unexpected rewit_trace output: %+v", traceResp.Result)
 	}
 }

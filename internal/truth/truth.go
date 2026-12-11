@@ -4,12 +4,15 @@ package truth
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,29 +39,39 @@ const (
 	ClaimSuperseded ClaimStatus = "superseded"
 )
 
+// FileEvidence binds a claim to the exact content state of a workspace file
+// at the time the claim was recorded.
+type FileEvidence struct {
+	Path    string `json:"path"`
+	SHA256  string `json:"sha256,omitempty"`
+	Missing bool   `json:"missing,omitempty"`
+}
+
 // Claim binds a derived fact or memory to the causal step that produced it.
 type Claim struct {
-	ID           string      `json:"id"`
-	StepID       string      `json:"step_id"`
-	SnapshotID   string      `json:"snapshot_id,omitempty"`
-	Branch       string      `json:"branch,omitempty"`
-	Summary      string      `json:"summary"`
-	Status       ClaimStatus `json:"status"`
-	Pinned       bool        `json:"pinned,omitempty"`
-	Tags         []string    `json:"tags,omitempty"`
-	SupersedesID string      `json:"supersedes_id,omitempty"`
-	Reason       string      `json:"reason,omitempty"`
-	CreatedAt    time.Time   `json:"created_at,omitempty"`
-	UpdatedAt    time.Time   `json:"updated_at,omitempty"`
+	ID           string         `json:"id"`
+	StepID       string         `json:"step_id"`
+	SnapshotID   string         `json:"snapshot_id,omitempty"`
+	Branch       string         `json:"branch,omitempty"`
+	Summary      string         `json:"summary"`
+	Status       ClaimStatus    `json:"status"`
+	Pinned       bool           `json:"pinned,omitempty"`
+	Tags         []string       `json:"tags,omitempty"`
+	Evidence     []FileEvidence `json:"evidence,omitempty"`
+	SupersedesID string         `json:"supersedes_id,omitempty"`
+	Reason       string         `json:"reason,omitempty"`
+	CreatedAt    time.Time      `json:"created_at,omitempty"`
+	UpdatedAt    time.Time      `json:"updated_at,omitempty"`
 }
 
 // ReconcileReport summarizes causal truth maintenance updates.
 type ReconcileReport struct {
-	HeadID     string   `json:"head_id"`
-	Active     int      `json:"active"`
-	Stale      int      `json:"stale"`
-	Superseded int      `json:"superseded"`
-	UpdatedIDs []string `json:"updated_ids,omitempty"`
+	HeadID       string              `json:"head_id"`
+	Active       int                 `json:"active"`
+	Stale        int                 `json:"stale"`
+	Superseded   int                 `json:"superseded"`
+	UpdatedIDs   []string            `json:"updated_ids,omitempty"`
+	DriftedPaths map[string][]string `json:"drifted_paths,omitempty"`
 }
 
 // GCOptions configures reachability-based snapshot garbage collection.
@@ -284,10 +297,139 @@ func (s *FileStore) updateStatusLocked(id string, status ClaimStatus, reason str
 	return c, nil
 }
 
+// CaptureEvidence snapshots the content SHA-256 (or absence) of each relative path
+// from snapshotID (or from snapStore.WorkspaceRoot when snapshotID is empty).
+func CaptureEvidence(snapStore *snapshot.Store, snapshotID string, paths []string) ([]FileEvidence, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if snapStore == nil {
+		return nil, errors.New("truth: snapStore is nil")
+	}
+
+	var manifest snapshot.Manifest
+	var hasManifest bool
+	if snapshotID != "" {
+		m, err := snapStore.LoadManifest(snapshotID)
+		if err != nil {
+			return nil, fmt.Errorf("truth: load manifest %s: %w", snapshotID, err)
+		}
+		manifest = m
+		hasManifest = true
+	}
+
+	seen := make(map[string]bool, len(paths))
+	normalized := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		rel, err := normalizeEvidencePath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if rel == "" || seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		normalized = append(normalized, rel)
+	}
+	sort.Strings(normalized)
+
+	out := make([]FileEvidence, 0, len(normalized))
+	for _, rel := range normalized {
+		ev, err := resolveEvidence(snapStore, manifest, hasManifest, rel)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func normalizeEvidencePath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", nil
+	}
+	p = filepath.ToSlash(filepath.Clean(p))
+	p = strings.TrimPrefix(p, "./")
+	if p == "." || p == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(p, "/") || p == ".." || strings.HasPrefix(p, "../") {
+		return "", fmt.Errorf("truth: evidence path must be workspace-relative: %q", raw)
+	}
+	return p, nil
+}
+
+func resolveEvidence(snapStore *snapshot.Store, manifest snapshot.Manifest, hasManifest bool, rel string) (FileEvidence, error) {
+	if hasManifest {
+		entry, ok := manifest.Files[rel]
+		if !ok {
+			return FileEvidence{Path: rel, Missing: true}, nil
+		}
+		if entry.SHA256 != "" {
+			return FileEvidence{Path: rel, SHA256: entry.SHA256}, nil
+		}
+		if entry.Symlink != "" {
+			sum := sha256.Sum256([]byte("symlink:" + entry.Symlink))
+			return FileEvidence{Path: rel, SHA256: hex.EncodeToString(sum[:])}, nil
+		}
+		fullPath, err := snapStore.ResolveFilePath(entry.SourceID, rel)
+		if err != nil {
+			return FileEvidence{}, err
+		}
+		hash, err := hashFileSHA256(fullPath)
+		if err != nil {
+			return FileEvidence{}, err
+		}
+		return FileEvidence{Path: rel, SHA256: hash}, nil
+	}
+
+	fullPath := filepath.Join(snapStore.WorkspaceRoot, filepath.FromSlash(rel))
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return FileEvidence{Path: rel, Missing: true}, nil
+	}
+	if err != nil {
+		return FileEvidence{}, fmt.Errorf("truth: stat evidence %s: %w", rel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return FileEvidence{}, fmt.Errorf("truth: readlink evidence %s: %w", rel, err)
+		}
+		sum := sha256.Sum256([]byte("symlink:" + target))
+		return FileEvidence{Path: rel, SHA256: hex.EncodeToString(sum[:])}, nil
+	}
+	hash, err := hashFileSHA256(fullPath)
+	if err != nil {
+		return FileEvidence{}, err
+	}
+	return FileEvidence{Path: rel, SHA256: hash}, nil
+}
+
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("truth: open evidence file %s: %w", path, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("truth: hash evidence file %s: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // Reconcile walks the causal timeline from activeHeadID (defaulting to dagStore.Head())
 // and marks claims off the active causal chain as stale, and claims superseded by
 // newer active claims as superseded.
 func (s *FileStore) Reconcile(dagStore *dag.FileStore, activeHeadID string) (ReconcileReport, error) {
+	return s.ReconcileWithSnapshots(dagStore, nil, activeHeadID)
+}
+
+// ReconcileWithSnapshots performs causal timeline reconciliation plus fine-grained
+// file provenance verification against the active head snapshot (when snapStore != nil).
+func (s *FileStore) ReconcileWithSnapshots(dagStore *dag.FileStore, snapStore *snapshot.Store, activeHeadID string) (ReconcileReport, error) {
 	if dagStore == nil {
 		return ReconcileReport{}, errors.New("truth: dagStore is nil")
 	}
@@ -306,6 +448,17 @@ func (s *FileStore) Reconcile(dagStore *dag.FileStore, activeHeadID string) (Rec
 	activeSteps := make(map[string]bool, len(ancestors))
 	for _, n := range ancestors {
 		activeSteps[n.ID] = true
+	}
+
+	var headManifest snapshot.Manifest
+	var hasHeadManifest bool
+	if snapStore != nil {
+		if headNode, err := dagStore.Get(activeHeadID); err == nil && headNode.SnapshotID != "" {
+			if m, err := snapStore.LoadManifest(headNode.SnapshotID); err == nil {
+				headManifest = m
+				hasHeadManifest = true
+			}
+		}
 	}
 
 	s.mu.Lock()
@@ -340,6 +493,24 @@ func (s *FileStore) Reconcile(dagStore *dag.FileStore, activeHeadID string) (Rec
 				c = updated
 				report.UpdatedIDs = append(report.UpdatedIDs, id)
 			}
+		} else if c.Status == ClaimActive && !c.Pinned && len(c.Evidence) > 0 && snapStore != nil {
+			drifted, err := checkEvidenceDrift(snapStore, headManifest, hasHeadManifest, c.Evidence)
+			if err != nil {
+				return ReconcileReport{}, err
+			}
+			if len(drifted) > 0 {
+				reason := "evidence changed: " + strings.Join(drifted, ", ")
+				updated, err := s.updateStatusLocked(id, ClaimStale, reason)
+				if err != nil {
+					return ReconcileReport{}, err
+				}
+				c = updated
+				report.UpdatedIDs = append(report.UpdatedIDs, id)
+				if report.DriftedPaths == nil {
+					report.DriftedPaths = make(map[string][]string)
+				}
+				report.DriftedPaths[id] = drifted
+			}
 		}
 
 		switch c.Status {
@@ -353,6 +524,20 @@ func (s *FileStore) Reconcile(dagStore *dag.FileStore, activeHeadID string) (Rec
 	}
 
 	return report, nil
+}
+
+func checkEvidenceDrift(snapStore *snapshot.Store, manifest snapshot.Manifest, hasManifest bool, evidence []FileEvidence) ([]string, error) {
+	var drifted []string
+	for _, ev := range evidence {
+		curr, err := resolveEvidence(snapStore, manifest, hasManifest, ev.Path)
+		if err != nil {
+			return nil, err
+		}
+		if curr.Missing != ev.Missing || curr.SHA256 != ev.SHA256 {
+			drifted = append(drifted, ev.Path)
+		}
+	}
+	return drifted, nil
 }
 
 // GC removes (or optionally archives before removing) snapshots that are no longer

@@ -133,8 +133,8 @@ rewit diff -C /path/to/ws -structural -json <left_step_or_branch> <right_step_or
 ### 記憶失效標記與快照 GC（M5）
 
 ```sh
-# 綁定一條記憶／斷言至特定步驟（加上 -pin 可跨 commit 保留為永久教訓）
-rewit truth add -C /path/to/ws -step <step_id> -summary "API auth passes integration test"
+# 綁定一條記憶／斷言至特定步驟（可加 -evidence 綁定檔案雜湊、-pin 跨 commit 保留為永久教訓）
+rewit truth add -C /path/to/ws -step <step_id> -evidence auth.go,config.go -summary "API auth passes integration test"
 rewit truth add -C /path/to/ws -pin -tags macos,apfs -summary "clonefile requires same APFS volume"
 
 # 釘選／解除釘選既有斷言，或匯出所有有效教訓（同步至 .rewit/lessons.md）
@@ -161,10 +161,19 @@ rewit snapshot compress -C /path/to/ws <snapshot_id>          # 轉為 APFS 透�
 rewit snapshot archive -C /path/to/ws <snapshot_id> out.aar   # 封存為 Apple Archive (LZFSE)
 ```
 
+### `agy-pcp` 遙測與 Token 歸因（Trace）
+
+```sh
+# 關聯目前 commit 週期內的因果步驟與 agy-pcp telemetry.jsonl（token、LCP 快取命中率、prefix_drift）
+rewit trace -C /path/to/ws
+rewit trace -C /path/to/ws -step <step_id> -json
+rewit trace -C /path/to/ws -log ~/.local/state/agy-pcp/telemetry/telemetry.jsonl -all
+```
+
 ### MCP Server（Agent 直接整合）
 
 ```sh
-# 啟動 stdio MCP server（提供 15 個工具：step/rewind/fork/diff/handoff/summarize/apply/status/try/truth_*/tree/checkpoint）
+# 啟動 stdio MCP server（提供 17 個工具：step/rewind/fork/diff/handoff/summarize/apply/status/trace/try/truth_*/tree/checkpoint）
 rewit mcp -C /path/to/ws
 ```
 
