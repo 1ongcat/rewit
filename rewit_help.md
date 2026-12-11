@@ -21,44 +21,20 @@ command -v rewit
 
 ---
 
-## 2. Agent Hooks 掛載設定
+## 2. 一鍵初始化、健檢與 Agent Hooks 掛載
 
-`rewit` 透過 [hooks/rewit-hook.sh](hooks/rewit-hook.sh) 接收 Agent 傳入 `stdin` 的生命週期 JSON（`cwd`、`conversationId`、`hookEventName`、`toolCall.name`、`toolCall.id`），並自動執行 `rewit step` 記錄當下工作區快照與因果節點。
+於任何目標專案直接執行：
 
-> **相依工具**：`rewit`、`jaq`（皆須位於 `PATH` 中）。
-
-### 啟用方式
-將 [hooks/hooks.example.json](hooks/hooks.example.json) 複製為目標專案的 `.agents/hooks.json`（或合併進全域自訂設定的 `hooks.json`）：
-
-```json
-{
-  "rewit-timeline": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
-        "timeout": 10
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "edit_file|write_file|run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
+```sh
+rewit init -C /path/to/repo     # 初始化 .rewit、設定 .git/info/exclude、安裝 Git Hooks 與 .agents/hooks.json，並輸出 MCP 設定片段
+rewit doctor -C /path/to/repo   # 驗證 APFS clonefile(2)、Hooks、difft/ast-grep/jaq 與 agy-pcp 遙測日誌
 ```
 
-- **`SessionStart`**：對話開始時拍下基準線快照。
-- **`PostToolUse`**：每次 `edit_file`、`write_file` 或 `run_command` 完成後自動補上一筆因果節點與零拷貝快照。
-- 若目標專案不在 APFS 或未安裝 `rewit`/`jaq`，hook 會安全略過（exit `0`），不阻塞 Agent 執行。
+`rewit init` 預設會將 `.agents/hooks.json` 指向 `rewit hook -inject-context`：
+- **`SessionStart`**：拍下基準快照，並將目前 commit 週期內的狀態、活躍使用者決策（`decisions`）與釘選教訓（`lessons.md`）以 Antigravity `injectSteps` 格式自動注入對話上下文。
+- **`PostToolUse`**：每次 `edit_file`、`write_file` 或 `run_command` 完成後自動記錄因果節點、增量快照與 Tool I/O（回傳 `{}` 不干擾工具輸出）。
+
+（若需手動參考範本，見 [hooks/hooks.example.json](hooks/hooks.example.json) 與 [hooks/rewit-hook.sh](hooks/rewit-hook.sh)。）
 
 ### Git Hooks（兩個 Commit 之間的生命週期）
 - **`prepare-commit-msg`**（[hooks/prepare-commit-msg.sh](hooks/prepare-commit-msg.sh)）：互動式 `git commit` 時，自動以 `rewit summarize -format commit` 預填微歷史摘要草稿。

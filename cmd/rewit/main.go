@@ -16,6 +16,7 @@ import (
 	"rewit/internal/matrix"
 	"rewit/internal/mcp"
 	"rewit/internal/replay"
+	"rewit/internal/setup"
 	"rewit/internal/snapshot"
 	"rewit/internal/telemetry"
 	"rewit/internal/truth"
@@ -70,6 +71,10 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runStatus(args[1:], stdout, stderr)
 	case "trace":
 		return runTrace(args[1:], stdout, stderr)
+	case "init":
+		return runInit(args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -85,7 +90,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, summarize, apply, status, trace, checkpoint, try, hook, mcp, version)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, summarize, apply, status, trace, init, doctor, checkpoint, try, hook, mcp, version)", args[0])
 	}
 }
 
@@ -105,6 +110,8 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  try         run parallel counterfactual experiments on forked APFS worktrees")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  trace       correlate causal steps with agy-pcp token/cache telemetry")
+	fmt.Fprintln(w, "  init        initialize .rewit store, git hooks, and .agents/hooks.json")
+	fmt.Fprintln(w, "  doctor      check APFS clonefile, hooks, companion tools, and telemetry")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
 	fmt.Fprintln(w, "  mcp         run pure-Go stdio MCP JSON-RPC 2.0 server")
@@ -712,6 +719,67 @@ func runTrace(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func runInit(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	gitHooks := fs.Bool("git-hooks", true, "install post-commit and prepare-commit-msg git hooks")
+	agentHooks := fs.Bool("agent-hooks", true, "configure .agents/hooks.json for SessionStart/PostToolUse")
+	force := fs.Bool("force", false, "overwrite existing rewit hook files/entries")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rep, err := setup.Init(setup.InitOptions{
+		Workspace:  *ws,
+		GitHooks:   *gitHooks,
+		AgentHooks: *agentHooks,
+		Force:      *force,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(rep)
+	}
+	fmt.Fprintf(stdout, "initialized rewit in %s\n", rep.Workspace)
+	if rep.BaselineStepID != "" {
+		fmt.Fprintf(stdout, "  baseline: %s\n", rep.BaselineStepID)
+	}
+	if rep.GitExcludeAdded {
+		fmt.Fprintln(stdout, "  git exclude: added .rewit/")
+	}
+	for _, h := range rep.InstalledHooks {
+		fmt.Fprintf(stdout, "  installed: %s\n", h)
+	}
+	for _, h := range rep.SkippedHooks {
+		fmt.Fprintf(stdout, "  kept:      %s\n", h)
+	}
+	fmt.Fprintf(stdout, "\nMCP config snippet (mcp_config.json):\n%s\n", rep.MCPSnippet)
+	return nil
+}
+
+func runDoctor(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rep, err := setup.Doctor(*ws)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(rep)
+	}
+	fmt.Fprint(stdout, setup.FormatDoctorText(rep))
+	return nil
+}
+
 func runReplay(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		fmt.Fprintln(stdout, "usage: rewit replay <record|stub|list> [flags] [-- command...]")
@@ -1172,6 +1240,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	skipUnchanged := fs.Bool("skip-unchanged", true, "reuse parent snapshot when no files changed")
 	keepFlag := fs.Int("keep", 32, "rolling window: keep at most N newest snapshots (0 disables)")
+	injectCtx := fs.Bool("inject-context", false, "emit Antigravity hook JSON (injectSteps on SessionStart, {} otherwise)")
 	quiet := fs.Bool("quiet", false, "suppress stdout output")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -1304,6 +1373,23 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		recorded = &rec
 	}
 
+	if *injectCtx {
+		if strings.EqualFold(eventName, "SessionStart") {
+			if msg := buildSessionStartContext(ws, dagStore); msg != "" {
+				return json.NewEncoder(stdout).Encode(map[string]any{
+					"injectSteps": []map[string]any{
+						{
+							"systemMessage": map[string]any{
+								"systemMessage": msg,
+							},
+						},
+					},
+				})
+			}
+		}
+		fmt.Fprintln(stdout, "{}")
+		return nil
+	}
 	if *quiet {
 		return nil
 	}
@@ -1316,6 +1402,63 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\n", node.ID, node.Branch, node.SnapshotID)
 	}
 	return nil
+}
+
+// buildSessionStartContext renders a concise intra-commit brief (status, active
+// user decisions, and pinned cross-commit lessons) for SessionStart injection.
+func buildSessionStartContext(ws string, dagStore *dag.FileStore) string {
+	st := dagStore.Status()
+	decisions := dagStore.Decisions(st.ActiveBranch)
+
+	var pinned []truth.Claim
+	if truthStore, err := truth.NewFileStore(ws); err == nil {
+		pinned = truthStore.PinnedClaims()
+	}
+
+	// Only inject when there is meaningful prior state beyond the brand-new SessionStart step.
+	if st.StepsSinceCheckpoint <= 1 && len(decisions) == 0 && len(pinned) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[rewit context] branch=%s steps_since_checkpoint=%d", st.ActiveBranch, st.StepsSinceCheckpoint)
+	if st.LastGreenID != "" {
+		fmt.Fprintf(&b, " last_green=%s", st.LastGreenID)
+	}
+	b.WriteByte('\n')
+
+	if len(decisions) > 0 {
+		b.WriteString("Active User Decisions:\n")
+		limit := len(decisions)
+		start := 0
+		if limit > 5 {
+			start = limit - 5
+		}
+		for _, rec := range decisions[start:] {
+			fmt.Fprintf(&b, "- [%s] %s", rec.Decision.Scope, rec.Decision.Choice)
+			if rec.Decision.Rationale != "" {
+				fmt.Fprintf(&b, " (%s)", rec.Decision.Rationale)
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if len(pinned) > 0 {
+		b.WriteString("Pinned Cross-Commit Lessons:\n")
+		limit := len(pinned)
+		start := 0
+		if limit > 8 {
+			start = limit - 8
+		}
+		for _, c := range pinned[start:] {
+			fmt.Fprintf(&b, "- %s", c.Summary)
+			if len(c.Tags) > 0 {
+				fmt.Fprintf(&b, " [%s]", strings.Join(c.Tags, ", "))
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func runHandoff(args []string, stdout, stderr io.Writer) error {

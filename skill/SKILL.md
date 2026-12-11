@@ -1,0 +1,36 @@
+---
+name: rewit
+description: Operates the rewit Causal Epistemic Runtime (APFS COW snapshots, intra-commit timeline, parallel counterfactual try, file-backed truth claims, user decision records, and agy-pcp token/cache trace) via CLI or MCP. Use when the user asks to rewind/fork/diff workspace states, run parallel fix experiments, record architectural decisions or pinned lessons, check intra-commit status/summarize, initialize rewit hooks, or inspect agy-pcp token/cache attribution.
+---
+
+# `rewit` Operating Playbook
+
+`rewit` manages **intra-commit micro-history** (between the previous `git commit` baseline and the next commit) without touching `.git`. Prefer `rewit` MCP tools when the `rewit` MCP server is connected; otherwise run the `rewit` CLI directly.
+
+## 1. Zero-Friction Onboarding
+
+```sh
+rewit init -C <ws>     # initializes .rewit, git exclude, git hooks, and .agents/hooks.json
+rewit doctor -C <ws>   # verifies APFS clonefile(2), hooks, companion tools, and agy-pcp telemetry
+```
+
+## 2. When to Call Which Operation (High-Signal Rules)
+
+| Situation | CLI / MCP Action | Why |
+| :--- | :--- | :--- |
+| Starting a risky refactor | `rewit step -C <ws> -note "before <task>"` (`rewit_step`) | Zero-copy APFS rollback anchor |
+| Tests / build just passed | `rewit step -C <ws> -green -note "tests green"` (`rewit_step` with `green: true`) | Moves `-last-green` safe-point forward |
+| Stuck or broken edit | `rewit rewind -C <ws> -last-green` (`rewit_rewind` with `last_green: true`) | Instant workspace restore without touching `.git` |
+| 2–3 competing fix ideas | `rewit try -C <ws> -promote auto -case a="..." -case b="..."` (`rewit_try`) | Parallel APFS COW worktrees; auto-promotes first green variant |
+| User makes a design choice | Pass `-decision`, `-rejected`, `-rationale`, `-decision-scope branch\|global` on `step`/`fork`/`rewind`/`apply` | Preserves "why" in tree, handoff, SessionStart, and commit drafts |
+| Recording a fragile fact | `rewit truth add -C <ws> -evidence path1,path2 -summary "..."` (`rewit_truth_add`) | Auto-marks `stale` on `reconcile` if evidence file hashes drift |
+| Cross-commit gotcha/invariant | `rewit truth add -C <ws> -pin -tags ... -summary "..."` (`rewit_truth_add` with `pin: true`) | Survives `checkpoint`, `rewind`, and syncs to `.rewit/lessons.md` |
+| Delegating to a subagent | `rewit handoff -C <ws>` (`rewit_handoff`) | Compact AST/symbol delta + decisions + active claims (saves tokens) |
+| Preparing a commit / PR | `rewit summarize -C <ws> -format commit\|pr` (`rewit_summarize`) | Distills intra-commit steps + decisions into commit/PR text |
+| Auditing token/cache burn | `rewit trace -C <ws>` (`rewit_trace`) | Correlates steps with `agy-pcp` `telemetry.jsonl` (`prefix_drift`, cache hit %) |
+
+## 3. Guardrails
+
+- **Same APFS volume**: `rewit` snapshots and `fork -dir` must reside on the same APFS volume (`EXDEV` otherwise).
+- **Never edit `.rewit/` manually**: always use `rewit` CLI/MCP so `oplog.jsonl`, `claims.jsonl`, and `lessons.md` stay consistent.
+- **Keep noise low**: do not call `rewit_step` after every trivial read-only command; snapshot at meaningful milestones, before risky edits, and after green verifications.

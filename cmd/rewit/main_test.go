@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -991,5 +992,75 @@ func TestCLI_TruthEvidenceAndTrace(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "turns=2") || !strings.Contains(out.String(), "prefix_drift=1") {
 		t.Fatalf("unexpected trace output:\n%s", out.String())
+	}
+}
+
+func TestCLI_InitDoctorAndSessionStartInject(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"init", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("init failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "mcpServers") {
+		t.Fatalf("expected MCP snippet in init output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"doctor", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("doctor failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "apfs_clonefile") || !strings.Contains(out.String(), "git_hooks") {
+		t.Fatalf("unexpected doctor output:\n%s", out.String())
+	}
+
+	// Add a decision and a pinned lesson so SessionStart has rich context to inject.
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-green", "-decision", "Use pure Go", "-decision-scope", "global", "-note", "arch"}, &out, &errBuf); err != nil {
+		t.Fatalf("step failed: %v (%s)", err, errBuf.String())
+	}
+	out.Reset()
+	if err := run([]string{"truth", "add", "-C", ws, "-pin", "-tags", "apfs", "-summary", "Same volume required"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth add failed: %v (%s)", err, errBuf.String())
+	}
+
+	// Simulate Antigravity SessionStart hook with -inject-context.
+	payload := fmt.Sprintf(`{"cwd":%q,"conversationId":"conv-1","hookEventName":"SessionStart"}`, ws)
+	out.Reset()
+	if err := runWithStdin([]string{"hook", "-inject-context"}, strings.NewReader(payload), &out, &errBuf); err != nil {
+		t.Fatalf("hook SessionStart failed: %v (%s)", err, errBuf.String())
+	}
+	var hookOut struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &hookOut); err != nil {
+		t.Fatalf("decode hook injectSteps json: %v (raw=%s)", err, out.String())
+	}
+	if len(hookOut.InjectSteps) != 1 {
+		t.Fatalf("expected 1 injectStep, got %+v", hookOut)
+	}
+	msg := hookOut.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, "Use pure Go") || !strings.Contains(msg, "Same volume required") {
+		t.Fatalf("expected decision and pinned lesson in SessionStart context:\n%s", msg)
+	}
+
+	// Simulate PostToolUse hook with -inject-context -> should emit {}.
+	postPayload := fmt.Sprintf(`{"cwd":%q,"conversationId":"conv-1","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"edit_file"}}`, ws)
+	out.Reset()
+	if err := runWithStdin([]string{"hook", "-inject-context"}, strings.NewReader(postPayload), &out, &errBuf); err != nil {
+		t.Fatalf("hook PostToolUse failed: %v (%s)", err, errBuf.String())
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} for PostToolUse inject-context, got %q", out.String())
 	}
 }

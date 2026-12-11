@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
+        "command": "rewit hook -inject-context",
         "timeout": 10
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
+            "command": "rewit hook -inject-context",
             "timeout": 10
           }
         ]
