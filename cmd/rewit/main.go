@@ -99,6 +99,7 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	parentFlag := fs.String("parent", "", "parent snapshot ID for incremental delta snapshot")
 	beforeFlag := fs.String("before", "", "prune snapshots older than this snapshot ID (defaults to latest)")
+	keepFlag := fs.Int("keep", -1, "keep at most N newest snapshots when pruning (0+)")
 	dryRun := fs.Bool("dry-run", false, "preview snapshots to prune without deleting")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
@@ -205,6 +206,21 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 		return nil
 
 	case "prune":
+		if *keepFlag >= 0 {
+			pruned, err := store.PruneKeep(*keepFlag, *dryRun)
+			if err != nil {
+				return err
+			}
+			if *jsonOut {
+				return json.NewEncoder(stdout).Encode(map[string]any{
+					"keep":    *keepFlag,
+					"pruned":  pruned,
+					"dry_run": *dryRun,
+				})
+			}
+			fmt.Fprintf(stdout, "pruned=%d\tkeep=%d\tdry_run=%v\n", len(pruned), *keepFlag, *dryRun)
+			return nil
+		}
 		target := *beforeFlag
 		if target == "" && len(rest) > 0 {
 			target = rest[0]
@@ -784,6 +800,8 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	wsFlag := fs.String("C", "", "workspace directory override (defaults to payload cwd/workspacePaths)")
 	branch := fs.String("branch", "", "branch name (defaults to active branch)")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	skipUnchanged := fs.Bool("skip-unchanged", true, "reuse parent snapshot when no files changed")
+	keepFlag := fs.Int("keep", 32, "rolling window: keep at most N newest snapshots (0 disables)")
 	quiet := fs.Bool("quiet", false, "suppress stdout output")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -867,9 +885,15 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	snapOpts := parseOptions(*ignoreFlag)
 	snapOpts.ParentID = headSnapshotID(dagStore, *branch)
+	snapOpts.SkipIfUnchanged = *skipUnchanged
 	snapInfo, err := snapStore.Create("", snapOpts)
 	if err != nil {
 		return err
+	}
+	if *keepFlag > 0 && snapInfo.ID != snapOpts.ParentID {
+		if _, err := snapStore.PruneKeep(*keepFlag, false); err != nil {
+			return err
+		}
 	}
 	node, err := dagStore.AppendNode(dag.StepNode{
 		Branch:         *branch,

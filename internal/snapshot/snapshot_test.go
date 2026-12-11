@@ -517,3 +517,63 @@ func TestStore_PruneBefore(t *testing.T) {
 		t.Fatalf("unexpected remaining snapshots: %+v", remaining)
 	}
 }
+
+func TestStore_SkipIfUnchangedAndPruneKeep(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "a.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := store.Create("snap_20261211T000001_s1", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No file changes -> SkipIfUnchanged should return s1 without creating a new dir.
+	reused, err := store.Create("snap_20261211T000002_skip", Options{
+		ParentID:        s1.ID,
+		SkipIfUnchanged: true,
+	})
+	if err != nil {
+		t.Fatalf("SkipIfUnchanged create failed: %v", err)
+	}
+	if reused.ID != s1.ID {
+		t.Fatalf("expected reused ID %s, got %s", s1.ID, reused.ID)
+	}
+	if _, err := os.Stat(filepath.Join(store.SnapshotsDir, "snap_20261211T000002_skip")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected skipped snapshot dir not to exist, got err=%v", err)
+	}
+
+	// Create two more snapshots and test PruneKeep(2).
+	if err := os.WriteFile(f, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create("snap_20261211T000003_s2", Options{ParentID: s1.ID, SkipIfUnchanged: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte("v3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create("snap_20261211T000004_s3", Options{ParentID: "snap_20261211T000003_s2", SkipIfUnchanged: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := store.PruneKeep(2, false)
+	if err != nil {
+		t.Fatalf("PruneKeep failed: %v", err)
+	}
+	if len(pruned) != 1 || pruned[0] != s1.ID {
+		t.Fatalf("expected %s to be pruned, got %v", s1.ID, pruned)
+	}
+	remaining, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining snapshots, got %d", len(remaining))
+	}
+}

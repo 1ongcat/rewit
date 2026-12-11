@@ -23,6 +23,8 @@ const (
 	manifestVersion  = 1
 )
 
+var errUnchanged = errors.New("snapshot: workspace unchanged relative to parent")
+
 // FileEntry describes a single file or symlink tracked in a snapshot manifest.
 type FileEntry struct {
 	SourceID  string      `json:"source_id"`
@@ -292,6 +294,11 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	sort.Strings(manifest.Changed)
 	sort.Strings(manifest.Deleted)
 
+	if opts.SkipIfUnchanged && hasParent && len(manifest.Changed) == 0 && len(manifest.Deleted) == 0 {
+		_ = os.RemoveAll(dst)
+		return errUnchanged
+	}
+
 	if err := s.writeManifest(id, manifest); err != nil {
 		_ = os.RemoveAll(dst)
 		return err
@@ -546,6 +553,35 @@ func (s *Store) PruneBefore(beforeID string, dryRun bool) ([]string, error) {
 		if info.ID == beforeID {
 			break
 		}
+		candidates = append(candidates, info.ID)
+	}
+	if dryRun {
+		return candidates, nil
+	}
+	for _, id := range candidates {
+		if err := s.Delete(id); err != nil {
+			return nil, err
+		}
+	}
+	return candidates, nil
+}
+
+// PruneKeep deletes the oldest snapshots so that at most keep snapshots remain.
+// Referenced files in deleted snapshots are promoted automatically via Delete.
+func (s *Store) PruneKeep(keep int, dryRun bool) ([]string, error) {
+	if keep < 0 {
+		return nil, errors.New("snapshot: keep must be >= 0")
+	}
+	infos, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	if len(infos) <= keep {
+		return nil, nil
+	}
+	cut := len(infos) - keep
+	candidates := make([]string, 0, cut)
+	for _, info := range infos[:cut] {
 		candidates = append(candidates, info.ID)
 	}
 	if dryRun {

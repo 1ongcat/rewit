@@ -464,17 +464,45 @@ func TestCLI_HookWorkflow(t *testing.T) {
 		t.Fatalf("unexpected stored entries for %s: %+v", res2.Step.ID, entries)
 	}
 
-	// Verify hook step 2 created an incremental delta snapshot with ParentID = step 1 snapshot.
+	// Verify hook step 2 reused step 1's snapshot because no files changed,
+	// and step 3 creates a new delta snapshot when a file is modified.
 	snapStore, err := snapshot.NewStore(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info2, err := snapStore.Get(res2.Step.SnapshotID)
+	if res2.Step.SnapshotID != res1.Step.SnapshotID {
+		t.Fatalf("expected unchanged hook step 2 to reuse snapshot %s, got %s", res1.Step.SnapshotID, res2.Step.SnapshotID)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	toolPayload3, _ := json.Marshal(map[string]any{
+		"workspacePaths": []string{ws},
+		"conversationId": "conv-1",
+		"sessionId":      "sess-1",
+		"hookEventName":  "PostToolUse",
+		"toolCall": map[string]any{
+			"id":     "tc-43",
+			"name":   "edit_file",
+			"input":  map[string]any{"path": "app.go"},
+			"output": "ok",
+		},
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(toolPayload3), &out, &errBuf); err != nil {
+		t.Fatalf("PostToolUse hook 3 failed: %v (%s)", err, errBuf.String())
+	}
+	var res3 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res3); err != nil {
+		t.Fatalf("decode hookResult 3: %v", err)
+	}
+	info3, err := snapStore.Get(res3.Step.SnapshotID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info2.ParentID != res1.Step.SnapshotID || info2.ChangedCount != 0 {
-		t.Fatalf("expected delta snapshot with parent=%s changed=0, got %+v", res1.Step.SnapshotID, info2)
+	if info3.ParentID != res1.Step.SnapshotID || info3.ChangedCount != 1 {
+		t.Fatalf("expected delta snapshot with parent=%s changed=1, got %+v", res1.Step.SnapshotID, info3)
 	}
 }
 

@@ -45,6 +45,9 @@ type Options struct {
 	ParentID string
 	// GitRef optionally overrides the auto-detected "<branch>@<commit>" tag.
 	GitRef string
+	// SkipIfUnchanged reuses ParentID without creating a new snapshot when no
+	// files were added, modified, or deleted relative to ParentID.
+	SkipIfUnchanged bool
 }
 
 // Info describes a stored workspace snapshot.
@@ -114,6 +117,9 @@ func (s *Store) Create(id string, opts Options) (Info, error) {
 		return Info{}, err
 	}
 	if err := s.createDeltaSnapshot(id, opts); err != nil {
+		if errors.Is(err, errUnchanged) && opts.ParentID != "" {
+			return s.Get(opts.ParentID)
+		}
 		return Info{}, err
 	}
 	return s.Get(id)
