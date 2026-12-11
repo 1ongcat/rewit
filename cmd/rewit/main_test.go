@@ -816,3 +816,52 @@ func TestCLI_LastGreenRewind(t *testing.T) {
 		t.Fatalf("expected code.txt=good-v1 after -last-green, got %q", got)
 	}
 }
+
+func TestCLI_StatusAndLogCheckpointBoundary(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "work.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "before-cp"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+	if err := os.WriteFile(f, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"checkpoint", "-C", ws, "-note", "post-commit"}, &out, &errBuf); err != nil {
+		t.Fatalf("checkpoint failed: %v", err)
+	}
+	if err := os.WriteFile(f, []byte("v3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-green", "-note", "after-cp"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	// Default log should exclude pre-checkpoint node "before-cp".
+	out.Reset()
+	if err := run([]string{"log", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("log failed: %v", err)
+	}
+	if strings.Contains(out.String(), "before-cp") || !strings.Contains(out.String(), "after-cp") {
+		t.Fatalf("expected log to start from checkpoint, got:\n%s", out.String())
+	}
+
+	// Status should report 1 step since checkpoint and 1 snapshot.
+	out.Reset()
+	if err := run([]string{"status", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("status failed: %v (%s)", err, errBuf.String())
+	}
+	var st statusResult
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if st.StepsSinceCheckpoint != 1 || st.LastGreenID == "" {
+		t.Fatalf("unexpected status result: %+v", st)
+	}
+}

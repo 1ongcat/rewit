@@ -391,6 +391,73 @@ func (s *FileStore) LastVerifiedID() string {
 	return ""
 }
 
+// TimelineStatus summarizes the current intra-commit causal timeline state.
+type TimelineStatus struct {
+	ActiveBranch         string            `json:"active_branch"`
+	HeadID               string            `json:"head_id,omitempty"`
+	HeadSnapshotID       string            `json:"head_snapshot_id,omitempty"`
+	HeadGitRef           string            `json:"head_git_ref,omitempty"`
+	LatestCheckpointID   string            `json:"latest_checkpoint_id,omitempty"`
+	StepsSinceCheckpoint int               `json:"steps_since_checkpoint"`
+	LastGreenID          string            `json:"last_green_id,omitempty"`
+	Branches             map[string]string `json:"branches,omitempty"`
+}
+
+// Status returns a TimelineStatus snapshot of the active branch and checkpoint epoch.
+func (s *FileStore) Status() TimelineStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	branches := make(map[string]string, len(s.branches))
+	for k, v := range s.branches {
+		branches[k] = v
+	}
+	headID := s.branches[s.activeBranch]
+	st := TimelineStatus{
+		ActiveBranch: s.activeBranch,
+		HeadID:       headID,
+		Branches:     branches,
+	}
+	if head, ok := s.nodes[headID]; ok {
+		st.HeadSnapshotID = head.SnapshotID
+		st.HeadGitRef = head.GitRef
+	}
+
+	var cpID string
+	for i := len(s.order) - 1; i >= 0; i-- {
+		id := s.order[i]
+		note := s.nodes[id].Note
+		if note == "post-commit" || note == "checkpoint" ||
+			strings.HasPrefix(note, "post-commit:") || strings.HasPrefix(note, "checkpoint:") {
+			cpID = id
+			break
+		}
+	}
+	st.LatestCheckpointID = cpID
+
+	if headID != "" {
+		if anc, err := s.ancestorsLocked(headID); err == nil {
+			counting := cpID == ""
+			for _, n := range anc {
+				if n.ID == cpID {
+					counting = true
+					continue
+				}
+				if counting {
+					st.StepsSinceCheckpoint++
+				}
+			}
+			for i := len(anc) - 1; i >= 0; i-- {
+				if anc[i].Verified {
+					st.LastGreenID = anc[i].ID
+					break
+				}
+			}
+		}
+	}
+	return st
+}
+
 // RenderTree renders the causal DAG as a pure 7-bit ASCII tree (with a spacing
 // line between steps) or a Mermaid flowchart.
 func (s *FileStore) RenderTree(format TreeFormat) (string, error) {

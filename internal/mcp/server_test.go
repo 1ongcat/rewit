@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 14 {
-		t.Fatalf("expected 14 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 15 {
+		t.Fatalf("expected 15 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -269,5 +269,35 @@ func TestServer_LastGreenRewind(t *testing.T) {
 	}
 	if string(got) != "green" {
 		t.Fatalf("expected app.txt=green after last_green rewind, got %q", got)
+	}
+}
+
+func TestServer_Status(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	var out bytes.Buffer
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_checkpoint","arguments":{"note":"post-commit"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"s1","green":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_status","arguments":{}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+	var stResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if stResp.Result.IsError || !strings.Contains(stResp.Result.Content[0].Text, `"steps_since_checkpoint": 1`) {
+		t.Fatalf("unexpected rewit_status result: %+v", stResp.Result)
 	}
 }

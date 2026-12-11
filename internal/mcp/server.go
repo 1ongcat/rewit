@@ -266,6 +266,33 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		}
 		return jsonResult(td)
 
+	case "rewit_status":
+		snapStore, dagStore, err := openSnapAndDAG(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		snaps, err := snapStore.List()
+		if err != nil {
+			return errorResult(err)
+		}
+		st := dagStore.Status()
+		return jsonResult(map[string]any{
+			"active_branch":          st.ActiveBranch,
+			"head_id":                st.HeadID,
+			"head_snapshot_id":       st.HeadSnapshotID,
+			"head_git_ref":           st.HeadGitRef,
+			"latest_checkpoint_id":   st.LatestCheckpointID,
+			"steps_since_checkpoint": st.StepsSinceCheckpoint,
+			"last_green_id":          st.LastGreenID,
+			"branches":               st.Branches,
+			"snapshots_count":        len(snaps),
+			"pinned_lessons_count":   len(truthStore.PinnedClaims()),
+		})
+
 	case "rewit_apply":
 		snapStore, dagStore, err := openSnapAndDAG(ws)
 		if err != nil {
@@ -944,6 +971,16 @@ func toolDefinitions() []toolDef {
 					"note":      map[string]any{"type": "string"},
 					"no_step":   map[string]any{"type": "boolean"},
 					"dry_run":   map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			Name:        "rewit_status",
+			Description: "Summarize current intra-commit timeline status (active branch, steps since checkpoint, last green step, snapshots, and pinned lessons).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": wsProp,
 				},
 			},
 		},

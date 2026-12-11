@@ -65,6 +65,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runSummarize(args[1:], stdout, stderr)
 	case "apply":
 		return runApply(args[1:], stdout, stderr)
+	case "status":
+		return runStatus(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -485,16 +487,86 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !*all {
+		if cpID := dagStore.LatestCheckpointID(); cpID != "" {
+			for i, n := range nodes {
+				if n.ID == cpID {
+					nodes = nodes[i:]
+					break
+				}
+			}
+		}
+	}
 	if *jsonOut {
 		return json.NewEncoder(stdout).Encode(nodes)
 	}
 	for _, n := range nodes {
+		greenTag := ""
+		if n.Verified {
+			greenTag = "\t[green]"
+		}
 		if n.GitRef != "" {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, n.Note)
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, greenTag, n.Note)
 		} else {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, n.Note)
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, greenTag, n.Note)
 		}
 	}
+	return nil
+}
+
+type statusResult struct {
+	dag.TimelineStatus
+	SnapshotsCount     int `json:"snapshots_count"`
+	PinnedLessonsCount int `json:"pinned_lessons_count"`
+}
+
+func runStatus(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	snaps, err := snapStore.List()
+	if err != nil {
+		return err
+	}
+	res := statusResult{
+		TimelineStatus:     dagStore.Status(),
+		SnapshotsCount:     len(snaps),
+		PinnedLessonsCount: len(truthStore.PinnedClaims()),
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(res)
+	}
+	fmt.Fprintf(stdout, "branch=%s\thead=%s\tcheckpoint=%s\tsteps=%d\tbranches=%d\tsnapshots=%d\tlessons=%d",
+		res.ActiveBranch,
+		res.HeadID,
+		res.LatestCheckpointID,
+		res.StepsSinceCheckpoint,
+		len(res.Branches),
+		res.SnapshotsCount,
+		res.PinnedLessonsCount,
+	)
+	if res.LastGreenID != "" {
+		fmt.Fprintf(stdout, "\tlast_green=%s", res.LastGreenID)
+	}
+	fmt.Fprintln(stdout)
 	return nil
 }
 

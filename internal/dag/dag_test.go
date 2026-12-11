@@ -279,3 +279,31 @@ func TestFileStore_MarkVerifiedAndLastVerifiedID(t *testing.T) {
 		t.Fatalf("expected [green] badge in tree output:\n%s", ascii)
 	}
 }
+
+func TestFileStore_Status(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "old", SnapshotID: "snap_0", Note: "pre"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "cp1", SnapshotID: "snap_1", Note: "post-commit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s1", SnapshotID: "snap_2", Note: "edit", Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s2", SnapshotID: "snap_3", Note: "wip"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.Status()
+	if st.ActiveBranch != "main" || st.HeadID != "s2" || st.LatestCheckpointID != "cp1" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	if st.StepsSinceCheckpoint != 2 || st.LastGreenID != "s1" {
+		t.Fatalf("expected steps_since_checkpoint=2 and last_green_id=s1, got %+v", st)
+	}
+}
