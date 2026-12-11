@@ -515,26 +515,36 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// DetectGitRef returns "<branch>@<short-commit>" for dir when it is inside a
-// Git repository with at least one commit, or "" otherwise.
+// DetectGitRef returns "<branch>@<short-commit>[-dirty]" for dir when it is
+// inside a Git repository with at least one commit, or "" otherwise.
+// Matches agy-pcp build.rs formatting (detached@sha[-dirty] for detached HEAD).
 func DetectGitRef(dir string) string {
 	if dir == "" {
-		return ""
-	}
-	branchOut, err := exec.Command("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output()
-	if err != nil {
 		return ""
 	}
 	commitOut, err := exec.Command("git", "-C", dir, "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
-	branch := strings.TrimSpace(string(branchOut))
 	commit := strings.TrimSpace(string(commitOut))
-	if branch == "" || commit == "" {
+	if commit == "" {
 		return ""
 	}
-	return branch + "@" + commit
+
+	branch := "detached"
+	if branchOut, err := exec.Command("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
+		if b := strings.TrimSpace(string(branchOut)); b != "" && b != "HEAD" {
+			branch = b
+		}
+	}
+
+	dirty := ""
+	if statusOut, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output(); err == nil {
+		if len(strings.TrimSpace(string(statusOut))) > 0 {
+			dirty = "-dirty"
+		}
+	}
+	return branch + "@" + commit + dirty
 }
 
 // PruneBefore deletes all snapshots ordered strictly before beforeID in Store.List().

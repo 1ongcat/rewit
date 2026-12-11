@@ -18,6 +18,9 @@ import (
 	"rewit/internal/truth"
 )
 
+// gitInfo is injected at build time via -ldflags "-X main.gitInfo=<branch>@<sha>[-dirty]".
+var gitInfo = "unknown"
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -60,11 +63,14 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "hook":
 		return runHook(args[1:], stdin, stdout, stderr)
+	case "version", "-V", "--version":
+		fmt.Fprintf(stdout, "rewit %s\n", gitInfo)
+		return nil
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, hook)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, hook, version)", args[0])
 	}
 }
 
@@ -84,6 +90,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
+	fmt.Fprintln(w, "  version     print build version (<branch>@<sha>[-dirty])")
 }
 
 func runSnapshot(args []string, stdout, stderr io.Writer) error {

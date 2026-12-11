@@ -470,8 +470,20 @@ func TestStore_DetectGitRef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	if !strings.HasPrefix(info.GitRef, "feat/delta@") || len(info.GitRef) <= len("feat/delta@") {
-		t.Fatalf("expected GitRef feat/delta@<hash>, got %q", info.GitRef)
+	if !strings.HasPrefix(info.GitRef, "feat/delta@") || strings.HasSuffix(info.GitRef, "-dirty") {
+		t.Fatalf("expected clean GitRef feat/delta@<hash>, got %q", info.GitRef)
+	}
+
+	// Dirty working tree should append "-dirty".
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("modified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	infoDirty, err := store.Create("g2", Options{ParentID: "g1"})
+	if err != nil {
+		t.Fatalf("Create dirty failed: %v", err)
+	}
+	if infoDirty.GitRef != info.GitRef+"-dirty" {
+		t.Fatalf("expected dirty GitRef %q, got %q", info.GitRef+"-dirty", infoDirty.GitRef)
 	}
 }
 
