@@ -514,3 +514,47 @@ func TestCLI_HandoffWorkflow(t *testing.T) {
 		t.Fatalf("expected markdown handoff output:\n%s", out.String())
 	}
 }
+
+func TestCLI_CheckpointWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "work.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "wip-1"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+	if err := os.WriteFile(f, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "wip-2"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{"checkpoint", "-C", ws, "-note", "post-commit", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("checkpoint failed: %v (%s)", err, errBuf.String())
+	}
+	var res checkpointResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode checkpoint json: %v", err)
+	}
+	if len(res.Pruned) != 2 || res.Snapshot == nil || res.Step == nil {
+		t.Fatalf("unexpected checkpoint result: %+v", res)
+	}
+
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := snapStore.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != res.Snapshot.ID {
+		t.Fatalf("expected only baseline snapshot %s remaining, got %+v", res.Snapshot.ID, list)
+	}
+}

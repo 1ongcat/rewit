@@ -474,3 +474,46 @@ func TestStore_DetectGitRef(t *testing.T) {
 		t.Fatalf("expected GitRef feat/delta@<hash>, got %q", info.GitRef)
 	}
 }
+
+func TestStore_PruneBefore(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create("snap_20261211T000001_aaaa", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create("snap_20261211T000002_bbbb", Options{ParentID: "snap_20261211T000001_aaaa"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create("snap_20261211T000003_cccc", Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	dry, err := store.PruneBefore("snap_20261211T000003_cccc", true)
+	if err != nil {
+		t.Fatalf("dry-run PruneBefore failed: %v", err)
+	}
+	if len(dry) != 2 {
+		t.Fatalf("expected 2 dry-run candidates, got %v", dry)
+	}
+
+	pruned, err := store.PruneBefore("snap_20261211T000003_cccc", false)
+	if err != nil {
+		t.Fatalf("PruneBefore failed: %v", err)
+	}
+	if len(pruned) != 2 {
+		t.Fatalf("expected 2 pruned snapshots, got %v", pruned)
+	}
+	remaining, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != "snap_20261211T000003_cccc" {
+		t.Fatalf("unexpected remaining snapshots: %+v", remaining)
+	}
+}

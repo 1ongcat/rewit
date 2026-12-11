@@ -529,3 +529,32 @@ func DetectGitRef(dir string) string {
 	}
 	return branch + "@" + commit
 }
+
+// PruneBefore deletes all snapshots ordered strictly before beforeID in Store.List().
+// When dryRun is true, no snapshots are deleted and the candidate IDs are returned.
+func (s *Store) PruneBefore(beforeID string, dryRun bool) ([]string, error) {
+	if _, err := s.Get(beforeID); err != nil {
+		return nil, err
+	}
+	infos, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+
+	var candidates []string
+	for _, info := range infos {
+		if info.ID == beforeID {
+			break
+		}
+		candidates = append(candidates, info.ID)
+	}
+	if dryRun {
+		return candidates, nil
+	}
+	for _, id := range candidates {
+		if err := s.Delete(id); err != nil {
+			return nil, err
+		}
+	}
+	return candidates, nil
+}

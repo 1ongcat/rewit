@@ -56,13 +56,15 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runTree(args[1:], stdout, stderr)
 	case "handoff":
 		return runHandoff(args[1:], stdout, stderr)
+	case "checkpoint":
+		return runCheckpoint(args[1:], stdout, stderr)
 	case "hook":
 		return runHook(args[1:], stdin, stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, hook)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, hook)", args[0])
 	}
 }
 
@@ -78,6 +80,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
 	fmt.Fprintln(w, "  handoff     generate a typed state handoff pack for subagent delegation")
+	fmt.Fprintln(w, "  checkpoint  create a fresh baseline snapshot and prune older snapshots")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
@@ -95,6 +98,8 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 	ws := fs.String("C", ".", "workspace directory")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	parentFlag := fs.String("parent", "", "parent snapshot ID for incremental delta snapshot")
+	beforeFlag := fs.String("before", "", "prune snapshots older than this snapshot ID (defaults to latest)")
+	dryRun := fs.Bool("dry-run", false, "preview snapshots to prune without deleting")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -199,6 +204,39 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "archived %s -> %s\n", rest[0], rest[1])
 		return nil
 
+	case "prune":
+		target := *beforeFlag
+		if target == "" && len(rest) > 0 {
+			target = rest[0]
+		}
+		if target == "" {
+			infos, err := store.List()
+			if err != nil {
+				return err
+			}
+			if len(infos) == 0 {
+				if *jsonOut {
+					return json.NewEncoder(stdout).Encode([]string{})
+				}
+				fmt.Fprintln(stdout, "pruned=0")
+				return nil
+			}
+			target = infos[len(infos)-1].ID
+		}
+		pruned, err := store.PruneBefore(target, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(map[string]any{
+				"before":  target,
+				"pruned":  pruned,
+				"dry_run": *dryRun,
+			})
+		}
+		fmt.Fprintf(stdout, "pruned=%d\tbefore=%s\tdry_run=%v\n", len(pruned), target, *dryRun)
+		return nil
+
 	default:
 		printSnapshotUsage(stderr)
 		return fmt.Errorf("rewit snapshot: unknown action %q", sub)
@@ -206,7 +244,7 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 }
 
 func printSnapshotUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|compress|archive> [flags] [args]")
+	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|prune|compress|archive> [flags] [args]")
 }
 
 func parseOptions(raw string) snapshot.Options {
@@ -978,6 +1016,84 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	fmt.Fprint(stdout, rendered)
+	return nil
+}
+
+type checkpointResult struct {
+	Step     *dag.StepNode  `json:"step,omitempty"`
+	Snapshot *snapshot.Info `json:"snapshot,omitempty"`
+	Pruned   []string       `json:"pruned,omitempty"`
+	DryRun   bool           `json:"dry_run,omitempty"`
+}
+
+func runCheckpoint(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("checkpoint", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	branch := fs.String("branch", "", "branch name (defaults to active branch)")
+	note := fs.String("note", "checkpoint", "checkpoint step note")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	dryRun := fs.Bool("dry-run", false, "preview snapshots to prune without modifying state")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	if *dryRun {
+		infos, err := snapStore.List()
+		if err != nil {
+			return err
+		}
+		pruned := make([]string, 0, len(infos))
+		for _, info := range infos {
+			pruned = append(pruned, info.ID)
+		}
+		res := checkpointResult{Pruned: pruned, DryRun: true}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(res)
+		}
+		fmt.Fprintf(stdout, "checkpoint dry_run=true\twould_prune=%d\n", len(pruned))
+		return nil
+	}
+
+	// Create a fresh self-contained baseline snapshot (ParentID = "") so older
+	// snapshots can be deleted immediately without file promotion.
+	snapInfo, err := snapStore.Create("", parseOptions(*ignoreFlag))
+	if err != nil {
+		return err
+	}
+	node, err := dagStore.AppendNode(dag.StepNode{
+		Branch:     *branch,
+		SnapshotID: snapInfo.ID,
+		GitRef:     snapInfo.GitRef,
+		Note:       *note,
+	})
+	if err != nil {
+		return err
+	}
+	pruned, err := snapStore.PruneBefore(snapInfo.ID, false)
+	if err != nil {
+		return err
+	}
+
+	res := checkpointResult{
+		Step:     &node,
+		Snapshot: &snapInfo,
+		Pruned:   pruned,
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(res)
+	}
+	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned))
 	return nil
 }
 
