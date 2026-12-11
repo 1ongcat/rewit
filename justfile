@@ -1,4 +1,5 @@
 set shell := ["zsh", "-cu"]
+export PATH := env("HOME") / "go/bin:" + env("PATH")
 
 default:
     @just --list
@@ -15,8 +16,14 @@ vet:
 lint:
     staticcheck ./...
 
+vuln:
+    govulncheck ./...
+
 test:
     go test -v ./...
+
+test-race:
+    go test -race ./...
 
 check: fmt-check vet lint test
 
@@ -33,8 +40,11 @@ build:
     else
         git_info="unknown"
     fi
-    go build -trimpath -ldflags="-s -w -X main.gitInfo=${git_info}" -o bin/rewit ./cmd/rewit
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.gitInfo=${git_info}" -o bin/rewit ./cmd/rewit
 
 install: build
     mkdir -p ~/.local/bin
     cp bin/rewit ~/.local/bin/rewit
+
+clean:
+    rm -rf bin

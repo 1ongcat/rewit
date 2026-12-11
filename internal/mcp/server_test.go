@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 17 {
-		t.Fatalf("expected 17 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 18 {
+		t.Fatalf("expected 18 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -430,5 +430,49 @@ func TestServer_TruthEvidenceAndTrace(t *testing.T) {
 	}
 	if traceResp.Result.IsError || !strings.Contains(traceResp.Result.Content[0].Text, `"turns": 1`) {
 		t.Fatalf("unexpected rewit_trace output: %+v", traceResp.Result)
+	}
+}
+
+func TestServer_Search(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"add APFS snapshot restore","decision":{"choice":"Use pure Go without CGO","rationale":"Zero external runtime"}}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_truth_add","arguments":{"summary":"不要覆寫頂層 .git 目錄","pin":true,"tags":["safety"]}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_search","arguments":{"query":"快照還原","limit":5}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_search","arguments":{"query":"pure Go","kinds":["decision"]}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var searchResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &searchResp); err != nil {
+		t.Fatal(err)
+	}
+	if searchResp.Result.IsError || !strings.Contains(searchResp.Result.Content[0].Text, "APFS snapshot restore") {
+		t.Fatalf("unexpected rewit_search cross-lingual output: %+v", searchResp.Result)
+	}
+
+	var decResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &decResp); err != nil {
+		t.Fatal(err)
+	}
+	if decResp.Result.IsError || !strings.Contains(decResp.Result.Content[0].Text, "Use pure Go without CGO") {
+		t.Fatalf("unexpected rewit_search decision output: %+v", decResp.Result)
 	}
 }

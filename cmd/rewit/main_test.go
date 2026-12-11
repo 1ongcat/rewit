@@ -1064,3 +1064,50 @@ func TestCLI_InitDoctorAndSessionStartInject(t *testing.T) {
 		t.Fatalf("expected {} for PostToolUse inject-context, got %q", out.String())
 	}
 }
+
+func TestCLISearch(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "implement fuzzy semantic search engine", "-decision", "Pure Go RRF hybrid search"}, &out, &errBuf); err != nil {
+		t.Fatalf("step failed: %v (%s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"truth", "add", "-C", ws, "-summary", "模糊語意檢索預設過濾過期記憶", "-pin"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth add failed: %v (%s)", err, errBuf.String())
+	}
+
+	// Text output with typo query
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"search", "-C", ws, "fuzxy", "sematic"}, &out, &errBuf); err != nil {
+		t.Fatalf("search text failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "implement fuzzy semantic search engine") {
+		t.Fatalf("expected step match in text output:\n%s", out.String())
+	}
+
+	// JSON output with CJK query
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"search", "-C", ws, "-json", "-kind", "lesson", "模糊語意"}, &out, &errBuf); err != nil {
+		t.Fatalf("search json failed: %v (%s)", err, errBuf.String())
+	}
+	var payload struct {
+		Hits []struct {
+			Kind  string `json:"kind"`
+			Title string `json:"title"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("decode search json: %v (raw=%s)", err, out.String())
+	}
+	if len(payload.Hits) == 0 || payload.Hits[0].Kind != "lesson" {
+		t.Fatalf("expected lesson hit in JSON output, got %+v", payload)
+	}
+}
