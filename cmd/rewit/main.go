@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"rewit/internal/dag"
+	"rewit/internal/diff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 )
@@ -40,11 +41,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runLog(args[1:], stdout, stderr)
 	case "replay":
 		return runReplay(args[1:], stdout, stderr)
+	case "diff":
+		return runDiff(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff)", args[0])
 	}
 }
 
@@ -57,6 +60,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  fork        fork a new branch from a historical step")
 	fmt.Fprintln(w, "  log         inspect causal timeline nodes")
 	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
+	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 }
 
@@ -416,4 +420,72 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("rewit replay: unknown action %q", sub)
 	}
+}
+
+func runDiff(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("usage: rewit diff [-C dir] [-structural] [-json] <left-step-or-branch> <right-step-or-branch>")
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	replayStore, err := replay.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	leftNode, err := resolveNodeRef(dagStore, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	rightNode, err := resolveNodeRef(dagStore, fs.Arg(1))
+	if err != nil {
+		return err
+	}
+
+	opts := diff.CompareOptions{
+		Ignore:         parseOptions(*ignoreFlag).Ignore,
+		WithStructural: *structural,
+	}
+	td, err := diff.CompareNodes(leftNode, rightNode, snapStore, replayStore, opts)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(td)
+	}
+
+	fmt.Fprintf(stdout, "diff %s (%s) -> %s (%s)\n", td.LeftNodeID, td.LeftBranch, td.RightNodeID, td.RightBranch)
+	for _, f := range td.Files {
+		fmt.Fprintf(stdout, "  [%s] %s (delta=%dB)\n", f.Status, f.Path, f.SizeDelta)
+	}
+	for _, tc := range td.ToolChanges {
+		fmt.Fprintf(stdout, "  [tool:%s] %s (%d -> %d)\n", tc.Status, tc.ToolName, tc.LeftExitCode, tc.RightExitCode)
+	}
+	fmt.Fprintf(stdout, "summary: +%d ~%d -%d files, %d tool deltas, %d failed tools\n",
+		td.Summary.Added, td.Summary.Modified, td.Summary.Deleted, td.Summary.ToolDeltas, td.Summary.FailedTools)
+	return nil
+}
+
+func resolveNodeRef(store *dag.FileStore, ref string) (dag.StepNode, error) {
+	branches, _ := store.Branches()
+	if headID, ok := branches[ref]; ok {
+		return store.Get(headID)
+	}
+	return store.Get(ref)
 }

@@ -1,15 +1,343 @@
 // Package diff compares parallel timeline snapshots and typed state deltas.
 package diff
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"rewit/internal/dag"
+	"rewit/internal/replay"
+	"rewit/internal/snapshot"
+)
+
+// DeltaStatus represents the change type of a file or tool invocation.
+type DeltaStatus string
+
+const (
+	StatusAdded    DeltaStatus = "added"
+	StatusModified DeltaStatus = "modified"
+	StatusDeleted  DeltaStatus = "deleted"
+)
+
+// CompareOptions configures snapshot and timeline comparison.
+type CompareOptions struct {
+	Ignore         map[string]bool
+	WithStructural bool // Attempt optional `difft --display json` on modified files.
+}
+
 // FileDelta summarizes a changed path between two timeline snapshots.
 type FileDelta struct {
-	Path   string `json:"path"`
-	Status string `json:"status"` // added | modified | deleted
+	Path       string `json:"path"`
+	Status     string `json:"status"` // added | modified | deleted
+	LeftHash   string `json:"left_hash,omitempty"`
+	RightHash  string `json:"right_hash,omitempty"`
+	SizeDelta  int64  `json:"size_delta,omitempty"`
+	Structural string `json:"structural,omitempty"`
+}
+
+// ToolIODelta summarizes a changed tool invocation between two nodes.
+type ToolIODelta struct {
+	ToolName      string `json:"tool_name"`
+	Input         string `json:"input"`
+	Status        string `json:"status"` // added | modified | deleted
+	LeftExitCode  int    `json:"left_exit_code,omitempty"`
+	RightExitCode int    `json:"right_exit_code,omitempty"`
+	LeftOutput    string `json:"left_output,omitempty"`
+	RightOutput   string `json:"right_output,omitempty"`
+}
+
+// Summary aggregates counts for quick handoff inspection.
+type Summary struct {
+	Added       int `json:"added"`
+	Modified    int `json:"modified"`
+	Deleted     int `json:"deleted"`
+	ToolDeltas  int `json:"tool_deltas"`
+	FailedTools int `json:"failed_tools"`
 }
 
 // TimelineDiff compares two causal nodes across filesystem and tool I/O state.
 type TimelineDiff struct {
-	LeftNodeID  string      `json:"left_node_id"`
-	RightNodeID string      `json:"right_node_id"`
-	Files       []FileDelta `json:"files,omitempty"`
+	LeftNodeID      string          `json:"left_node_id"`
+	RightNodeID     string          `json:"right_node_id"`
+	LeftBranch      string          `json:"left_branch,omitempty"`
+	RightBranch     string          `json:"right_branch,omitempty"`
+	LeftSnapshotID  string          `json:"left_snapshot_id,omitempty"`
+	RightSnapshotID string          `json:"right_snapshot_id,omitempty"`
+	Files           []FileDelta     `json:"files,omitempty"`
+	ToolChanges     []ToolIODelta   `json:"tool_changes,omitempty"`
+	FailedTools     []replay.ToolIO `json:"failed_tools,omitempty"`
+	Summary         Summary         `json:"summary"`
+}
+
+type fileEntry struct {
+	hash string
+	size int64
+}
+
+// CompareSnapshots computes sorted file deltas between leftDir and rightDir.
+func CompareSnapshots(leftDir, rightDir string, opts CompareOptions) ([]FileDelta, error) {
+	leftFiles, err := walkDigest(leftDir, opts.Ignore)
+	if err != nil {
+		return nil, fmt.Errorf("diff: scan left snapshot: %w", err)
+	}
+	rightFiles, err := walkDigest(rightDir, opts.Ignore)
+	if err != nil {
+		return nil, fmt.Errorf("diff: scan right snapshot: %w", err)
+	}
+
+	seen := make(map[string]bool, len(leftFiles)+len(rightFiles))
+	paths := make([]string, 0, len(leftFiles)+len(rightFiles))
+	for p := range leftFiles {
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for p := range rightFiles {
+		if !seen[p] {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+
+	var difftPath string
+	if opts.WithStructural {
+		difftPath, _ = exec.LookPath("difft")
+	}
+
+	var deltas []FileDelta
+	for _, rel := range paths {
+		l, lOK := leftFiles[rel]
+		r, rOK := rightFiles[rel]
+		switch {
+		case !lOK && rOK:
+			deltas = append(deltas, FileDelta{
+				Path:      rel,
+				Status:    string(StatusAdded),
+				RightHash: r.hash,
+				SizeDelta: r.size,
+			})
+		case lOK && !rOK:
+			deltas = append(deltas, FileDelta{
+				Path:      rel,
+				Status:    string(StatusDeleted),
+				LeftHash:  l.hash,
+				SizeDelta: -l.size,
+			})
+		case l.hash != r.hash:
+			d := FileDelta{
+				Path:      rel,
+				Status:    string(StatusModified),
+				LeftHash:  l.hash,
+				RightHash: r.hash,
+				SizeDelta: r.size - l.size,
+			}
+			if difftPath != "" {
+				d.Structural = runDifft(difftPath, filepath.Join(leftDir, rel), filepath.Join(rightDir, rel))
+			}
+			deltas = append(deltas, d)
+		}
+	}
+	return deltas, nil
+}
+
+// CompareToolIO compares recorded ToolIO slices between two causal nodes.
+func CompareToolIO(left, right []replay.ToolIO) []ToolIODelta {
+	leftMap := make(map[string]replay.ToolIO, len(left))
+	rightMap := make(map[string]replay.ToolIO, len(right))
+	var keys []string
+	seen := make(map[string]bool)
+
+	for _, rec := range left {
+		k := toolKey(rec)
+		leftMap[k] = rec
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	for _, rec := range right {
+		k := toolKey(rec)
+		rightMap[k] = rec
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+
+	var deltas []ToolIODelta
+	for _, k := range keys {
+		l, lOK := leftMap[k]
+		r, rOK := rightMap[k]
+		switch {
+		case !lOK && rOK:
+			deltas = append(deltas, ToolIODelta{
+				ToolName:      r.ToolName,
+				Input:         r.Input,
+				Status:        string(StatusAdded),
+				RightExitCode: r.ExitCode,
+				RightOutput:   r.Output,
+			})
+		case lOK && !rOK:
+			deltas = append(deltas, ToolIODelta{
+				ToolName:     l.ToolName,
+				Input:        l.Input,
+				Status:       string(StatusDeleted),
+				LeftExitCode: l.ExitCode,
+				LeftOutput:   l.Output,
+			})
+		case l.ExitCode != r.ExitCode || l.Output != r.Output:
+			deltas = append(deltas, ToolIODelta{
+				ToolName:      r.ToolName,
+				Input:         r.Input,
+				Status:        string(StatusModified),
+				LeftExitCode:  l.ExitCode,
+				RightExitCode: r.ExitCode,
+				LeftOutput:    l.Output,
+				RightOutput:   r.Output,
+			})
+		}
+	}
+	return deltas
+}
+
+// CompareNodes builds a Typed State Handoff diff between leftNode and rightNode.
+func CompareNodes(
+	leftNode, rightNode dag.StepNode,
+	snapStore *snapshot.Store,
+	replayStore *replay.FileStore,
+	opts CompareOptions,
+) (TimelineDiff, error) {
+	out := TimelineDiff{
+		LeftNodeID:      leftNode.ID,
+		RightNodeID:     rightNode.ID,
+		LeftBranch:      leftNode.Branch,
+		RightBranch:     rightNode.Branch,
+		LeftSnapshotID:  leftNode.SnapshotID,
+		RightSnapshotID: rightNode.SnapshotID,
+	}
+
+	if snapStore != nil && leftNode.SnapshotID != "" && rightNode.SnapshotID != "" {
+		leftPath, err := snapStore.SnapshotPath(leftNode.SnapshotID)
+		if err != nil {
+			return TimelineDiff{}, err
+		}
+		rightPath, err := snapStore.SnapshotPath(rightNode.SnapshotID)
+		if err != nil {
+			return TimelineDiff{}, err
+		}
+		files, err := CompareSnapshots(leftPath, rightPath, opts)
+		if err != nil {
+			return TimelineDiff{}, err
+		}
+		out.Files = files
+		for _, f := range files {
+			switch f.Status {
+			case string(StatusAdded):
+				out.Summary.Added++
+			case string(StatusModified):
+				out.Summary.Modified++
+			case string(StatusDeleted):
+				out.Summary.Deleted++
+			}
+		}
+	}
+
+	if replayStore != nil {
+		leftIO := replayStore.ListByStep(leftNode.ID)
+		rightIO := replayStore.ListByStep(rightNode.ID)
+		out.ToolChanges = CompareToolIO(leftIO, rightIO)
+		out.Summary.ToolDeltas = len(out.ToolChanges)
+		for _, rec := range rightIO {
+			if rec.ExitCode != 0 {
+				out.FailedTools = append(out.FailedTools, rec)
+			}
+		}
+		out.Summary.FailedTools = len(out.FailedTools)
+	}
+
+	return out, nil
+}
+
+func toolKey(rec replay.ToolIO) string {
+	if rec.InputHash != "" {
+		return rec.InputHash
+	}
+	return replay.HashInput(rec.ToolName, rec.Input)
+}
+
+func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry, error) {
+	entries := make(map[string]fileEntry)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		top := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+		if top == ".git" || top == ".rewit" || extraIgnore[top] {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256([]byte("symlink:" + target))
+			entries[filepath.ToSlash(rel)] = fileEntry{
+				hash: hex.EncodeToString(sum[:]),
+				size: int64(len(target)),
+			}
+			return nil
+		}
+		digest, size, err := hashFile(path)
+		if err != nil {
+			return err
+		}
+		entries[filepath.ToSlash(rel)] = fileEntry{hash: digest, size: size}
+		return nil
+	})
+	return entries, err
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func runDifft(difftPath, leftFile, rightFile string) string {
+	cmd := exec.Command(difftPath, "--display", "json", leftFile, rightFile)
+	out, err := cmd.Output()
+	if err != nil && len(out) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }

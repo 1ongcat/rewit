@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"rewit/internal/dag"
+	"rewit/internal/diff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 )
@@ -206,5 +207,46 @@ func TestCLI_ReplayWorkflow(t *testing.T) {
 	}
 	if len(list) != 1 {
 		t.Fatalf("expected 1 entry in replay list, got %d", len(list))
+	}
+}
+
+func TestCLI_DiffWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "code.go")
+	if err := os.WriteFile(f, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+	var s1 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s1); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(f, []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+	var s2 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s2); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"diff", "-C", ws, "-json", s1.ID, "main"}, &out, &errBuf); err != nil {
+		t.Fatalf("diff failed: %v (%s)", err, errBuf.String())
+	}
+	var td diff.TimelineDiff
+	if err := json.Unmarshal(out.Bytes(), &td); err != nil {
+		t.Fatalf("decode diff json: %v", err)
+	}
+	if td.Summary.Modified != 1 || len(td.Files) != 1 || td.Files[0].Path != "code.go" {
+		t.Fatalf("unexpected diff result: %+v", td)
 	}
 }
