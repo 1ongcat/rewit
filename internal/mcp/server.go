@@ -317,11 +317,12 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		dryRun := boolArg(args, "dry_run")
 		noStep := boolArg(args, "no_step")
 		report, err := diff.ApplyNodes(diff.ApplyOptions{
-			BaseNode:   baseNode,
-			TargetNode: targetNode,
-			SnapStore:  snapStore,
-			Paths:      strSliceArg(args, "paths"),
-			DryRun:     dryRun,
+			BaseNode:       baseNode,
+			TargetNode:     targetNode,
+			SnapStore:      snapStore,
+			Paths:          strSliceArg(args, "paths"),
+			ConflictPolicy: strArg(args, "conflict"),
+			DryRun:         dryRun,
 		})
 		if err != nil {
 			return errorResult(err)
@@ -1122,6 +1123,7 @@ func toolDefinitions() []toolDef {
 					"target":    map[string]any{"type": "string"},
 					"base":      map[string]any{"type": "string"},
 					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"conflict":  map[string]any{"type": "string", "enum": []string{"markers", "fail", "ours", "theirs"}},
 					"note":      map[string]any{"type": "string"},
 					"decision":  decisionProp,
 					"no_step":   map[string]any{"type": "boolean"},

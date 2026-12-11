@@ -1685,6 +1685,7 @@ func runApply(args []string, stdout, stderr io.Writer) error {
 	baseRef := fs.String("base", "", "base step ID or branch (defaults to LCA or latest checkpoint)")
 	targetRef := fs.String("target", "", "target step ID or branch to apply")
 	pathsFlag := fs.String("path", "", "comma-separated relative paths or prefixes to apply")
+	conflictPolicy := fs.String("conflict", "markers", "merge conflict policy: markers|fail|ours|theirs")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	note := fs.String("note", "", "optional step note")
 	df := bindDecisionFlags(fs)
@@ -1727,12 +1728,13 @@ func runApply(args []string, stdout, stderr io.Writer) error {
 	}
 
 	report, err := diff.ApplyNodes(diff.ApplyOptions{
-		BaseNode:   baseNode,
-		TargetNode: targetNode,
-		SnapStore:  snapStore,
-		Paths:      splitCSV(*pathsFlag),
-		Ignore:     parseOptions(*ignoreFlag).Ignore,
-		DryRun:     *dryRun,
+		BaseNode:       baseNode,
+		TargetNode:     targetNode,
+		SnapStore:      snapStore,
+		Paths:          splitCSV(*pathsFlag),
+		Ignore:         parseOptions(*ignoreFlag).Ignore,
+		ConflictPolicy: *conflictPolicy,
+		DryRun:         *dryRun,
 	})
 	if err != nil {
 		return err
@@ -1767,10 +1769,16 @@ func runApply(args []string, stdout, stderr io.Writer) error {
 	if *jsonOut {
 		return json.NewEncoder(stdout).Encode(res)
 	}
-	fmt.Fprintf(stdout, "apply %s..%s\tfiles=%d\tdry_run=%v\n",
-		report.BaseNodeID, report.TargetNodeID, len(report.Applied), report.DryRun)
+	fmt.Fprintf(stdout, "apply %s..%s\tfiles=%d\tmerged=%d\tconflicts=%d\tdry_run=%v\n",
+		report.BaseNodeID, report.TargetNodeID, len(report.Applied), len(report.Merged), len(report.Conflicts), report.DryRun)
 	for _, f := range report.Applied {
 		fmt.Fprintf(stdout, "  [%s] %s\n", f.Status, f.Path)
+	}
+	for _, m := range report.Merged {
+		fmt.Fprintf(stdout, "  [merged] %s\n", m)
+	}
+	for _, c := range report.Conflicts {
+		fmt.Fprintf(stdout, "  [conflict:%s] %s (%s)\n", c.Resolution, c.Path, c.Reason)
 	}
 	if res.Step != nil {
 		fmt.Fprintf(stdout, "recorded step %s (%s)\n", res.Step.ID, res.Step.Note)

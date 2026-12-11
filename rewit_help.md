@@ -71,9 +71,9 @@ rewit rewind -C /path/to/ws -last-green
 # 從指定歷史節點開出平行分支（加上 -dir 可同時建立獨立 APFS 工作區複本）
 rewit fork -C /path/to/ws -dir /path/to/alt-ws <from_step_id> alt
 
-# 將實驗分支（相對於 LCA / checkpoint）的淨差異套用回目前工作區（可選 -path 篩選與 -dry-run）
+# 將實驗分支（相對於 LCA / checkpoint）的淨差異套用回目前工作區（支援三方合併、-conflict markers|fail|ours|theirs、-path 與 -dry-run）
 rewit apply -C /path/to/ws alt
-rewit apply -C /path/to/ws -path pkg/foo.go,internal/ -dry-run alt
+rewit apply -C /path/to/ws -conflict fail -path pkg/foo.go,internal/ -dry-run alt
 
 # 將兩個 commit 之間的微歷史提煉為 commit message / PR Markdown / JSON 摘要
 rewit summarize -C /path/to/ws -format commit

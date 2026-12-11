@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"rewit/internal/dag"
+	"rewit/internal/flock"
 	"rewit/internal/snapshot"
 )
 
@@ -616,34 +617,39 @@ func (s *FileStore) GC(dagStore *dag.FileStore, snapStore *snapshot.Store, opts 
 }
 
 func (s *FileStore) load() error {
-	f, err := os.Open(s.Path)
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(s.Path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("truth: open claims: %w", err)
-	}
-	defer f.Close()
+	return flock.WithRLock(s.Path+".lock", func() error {
+		f, err := os.Open(s.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("truth: open claims: %w", err)
+		}
+		defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		lineNum := 0
+		for scanner.Scan() {
+			lineNum++
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var c Claim
+			if err := json.Unmarshal([]byte(line), &c); err != nil {
+				return fmt.Errorf("truth: parse claims line %d: %w", lineNum, err)
+			}
+			s.applyRecord(c)
 		}
-		var c Claim
-		if err := json.Unmarshal([]byte(line), &c); err != nil {
-			return fmt.Errorf("truth: parse claims line %d: %w", lineNum, err)
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("truth: scan claims: %w", err)
 		}
-		s.applyRecord(c)
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("truth: scan claims: %w", err)
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *FileStore) writeRecord(c Claim) error {
@@ -656,15 +662,17 @@ func (s *FileStore) writeRecord(c Claim) error {
 	}
 	data = append(data, '\n')
 
-	f, err := os.OpenFile(s.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("truth: open claims for append: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("truth: append claim: %w", err)
-	}
-	return f.Close()
+	return flock.WithLock(s.Path+".lock", func() error {
+		f, err := os.OpenFile(s.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("truth: open claims for append: %w", err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("truth: append claim: %w", err)
+		}
+		return f.Close()
+	})
 }
 
 func (s *FileStore) applyRecord(c Claim) {

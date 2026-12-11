@@ -1,8 +1,10 @@
 package diff
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"rewit/internal/dag"
@@ -220,5 +222,107 @@ func TestApplyNodes_SelectiveNetDiff(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(ws, "main_only.txt")); err != nil || string(got) != "stay" {
 		t.Fatalf("expected main_only.txt untouched (stay), got %q (%v)", got, err)
+	}
+}
+
+func TestApplyNodes_ThreeWayMergeAndConflicts(t *testing.T) {
+	ws := t.TempDir()
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseContent := "line1\nline2\nline3\nline4\nline5\n"
+	writeFile(t, filepath.Join(ws, "shared.txt"), baseContent)
+	writeFile(t, filepath.Join(ws, "conflict.txt"), "alpha\nbeta\n")
+	sBase, err := snapStore.Create("", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nBase, err := dagStore.AppendNode(dag.StepNode{SnapshotID: sBase.ID, Note: "base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Branch exp edits bottom of shared.txt and line 1 of conflict.txt.
+	if _, err := dagStore.Fork(nBase.ID, "exp"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ws, "shared.txt"), "line1\nline2\nline3\nline4\nline5-exp\n")
+	writeFile(t, filepath.Join(ws, "conflict.txt"), "alpha-exp\nbeta\n")
+	sExp, err := snapStore.Create("", snapshot.Options{ParentID: sBase.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nExp, err := dagStore.AppendNode(dag.StepNode{Branch: "exp", SnapshotID: sExp.ID, Note: "exp edits"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewind to base on main, edit top of shared.txt (non-overlapping) and line 1 of conflict.txt (overlapping).
+	if err := snapStore.Restore(sBase.ID, snapshot.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dagStore.Rewind(nBase.ID); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ws, "shared.txt"), "line1-main\nline2\nline3\nline4\nline5\n")
+	writeFile(t, filepath.Join(ws, "conflict.txt"), "alpha-main\nbeta\n")
+
+	// 1. Clean three-way merge on shared.txt only.
+	repClean, err := ApplyNodes(ApplyOptions{
+		BaseNode:   nBase,
+		TargetNode: nExp,
+		SnapStore:  snapStore,
+		Paths:      []string{"shared.txt"},
+	})
+	if err != nil {
+		t.Fatalf("clean three-way apply failed: %v", err)
+	}
+	if len(repClean.Merged) != 1 || repClean.Merged[0] != "shared.txt" || len(repClean.Conflicts) != 0 {
+		t.Fatalf("expected clean merge on shared.txt, got %+v", repClean)
+	}
+	mergedBytes, _ := os.ReadFile(filepath.Join(ws, "shared.txt"))
+	if string(mergedBytes) != "line1-main\nline2\nline3\nline4\nline5-exp\n" {
+		t.Fatalf("unexpected merged shared.txt:\n%s", string(mergedBytes))
+	}
+
+	// 2. Overlapping edit on conflict.txt with policy="fail" should abort without writing markers.
+	repFail, err := ApplyNodes(ApplyOptions{
+		BaseNode:       nBase,
+		TargetNode:     nExp,
+		SnapStore:      snapStore,
+		Paths:          []string{"conflict.txt"},
+		ConflictPolicy: "fail",
+	})
+	if !errors.Is(err, ErrMergeConflict) {
+		t.Fatalf("expected ErrMergeConflict, got err=%v rep=%+v", err, repFail)
+	}
+	stillMain, _ := os.ReadFile(filepath.Join(ws, "conflict.txt"))
+	if string(stillMain) != "alpha-main\nbeta\n" {
+		t.Fatalf("policy=fail should not overwrite conflict.txt, got:\n%s", string(stillMain))
+	}
+
+	// 3. Default policy="markers" writes conflict markers and reports conflict.
+	repMarkers, err := ApplyNodes(ApplyOptions{
+		BaseNode:       nBase,
+		TargetNode:     nExp,
+		SnapStore:      snapStore,
+		Paths:          []string{"conflict.txt"},
+		ConflictPolicy: "markers",
+	})
+	if err != nil {
+		t.Fatalf("policy=markers should not return error, got: %v", err)
+	}
+	if len(repMarkers.Conflicts) != 1 || repMarkers.Conflicts[0].Resolution != "markers" {
+		t.Fatalf("expected 1 markers conflict, got %+v", repMarkers.Conflicts)
+	}
+	markedBytes, _ := os.ReadFile(filepath.Join(ws, "conflict.txt"))
+	if !strings.Contains(string(markedBytes), "<<<<<<< current") || !strings.Contains(string(markedBytes), ">>>>>>> exp") {
+		t.Fatalf("expected conflict markers in conflict.txt:\n%s", string(markedBytes))
 	}
 }

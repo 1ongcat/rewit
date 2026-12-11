@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"rewit/internal/flock"
 )
 
 const (
@@ -807,34 +809,39 @@ func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
 }
 
 func (s *FileStore) load() error {
-	f, err := os.Open(s.OplogPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(s.OplogPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("dag: open oplog: %w", err)
-	}
-	defer f.Close()
+	return flock.WithRLock(s.OplogPath+".lock", func() error {
+		f, err := os.Open(s.OplogPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("dag: open oplog: %w", err)
+		}
+		defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		lineNum := 0
+		for scanner.Scan() {
+			lineNum++
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var entry OplogEntry
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				return fmt.Errorf("dag: parse oplog line %d: %w", lineNum, err)
+			}
+			s.applyEntry(entry)
 		}
-		var entry OplogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return fmt.Errorf("dag: parse oplog line %d: %w", lineNum, err)
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("dag: scan oplog: %w", err)
 		}
-		s.applyEntry(entry)
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("dag: scan oplog: %w", err)
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *FileStore) writeEntry(entry OplogEntry) error {
@@ -847,15 +854,17 @@ func (s *FileStore) writeEntry(entry OplogEntry) error {
 	}
 	data = append(data, '\n')
 
-	f, err := os.OpenFile(s.OplogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("dag: open oplog for append: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("dag: append oplog: %w", err)
-	}
-	return f.Close()
+	return flock.WithLock(s.OplogPath+".lock", func() error {
+		f, err := os.OpenFile(s.OplogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("dag: open oplog for append: %w", err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("dag: append oplog: %w", err)
+		}
+		return f.Close()
+	})
 }
 
 func (s *FileStore) applyEntry(entry OplogEntry) {
