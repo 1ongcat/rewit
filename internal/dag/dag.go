@@ -31,7 +31,43 @@ var (
 	ErrInvalidBranch = errors.New("dag: invalid branch name")
 	// ErrBranchExists is returned when forking into an already existing branch.
 	ErrBranchExists = errors.New("dag: branch already exists")
+	// ErrInvalidDecisionScope is returned when a decision scope is unsupported.
+	ErrInvalidDecisionScope = errors.New("dag: invalid decision scope")
 )
+
+// DecisionScope defines the causal lifetime of a recorded decision.
+type DecisionScope string
+
+const (
+	DecisionScopeBranch DecisionScope = "branch"
+	DecisionScopeGlobal DecisionScope = "global"
+)
+
+// Decision records an explicit user (or agent) architectural/workflow choice
+// attached to a causal step or timeline transition (step, fork, rewind, apply).
+type Decision struct {
+	Question  string        `json:"question,omitempty"`
+	Choice    string        `json:"choice"`
+	Rejected  []string      `json:"rejected,omitempty"`
+	Rationale string        `json:"rationale,omitempty"`
+	Scope     DecisionScope `json:"scope,omitempty"`
+	DecidedBy string        `json:"decided_by,omitempty"`
+	DecidedAt time.Time     `json:"decided_at,omitempty"`
+}
+
+// IsEmpty reports whether the decision carries no choice.
+func (d Decision) IsEmpty() bool {
+	return strings.TrimSpace(d.Choice) == ""
+}
+
+// DecisionRecord pairs a Decision with its causal timeline context.
+type DecisionRecord struct {
+	Op        OpKind    `json:"op"`
+	StepID    string    `json:"step_id"`
+	Branch    string    `json:"branch"`
+	Decision  Decision  `json:"decision"`
+	Timestamp time.Time `json:"timestamp"`
+}
 
 // OpKind identifies an append-only operation in oplog.jsonl.
 type OpKind string
@@ -56,6 +92,7 @@ type StepNode struct {
 	Note           string    `json:"note,omitempty"`
 	Verified       bool      `json:"verified,omitempty"`
 	VerifiedBy     string    `json:"verified_by,omitempty"`
+	Decision       *Decision `json:"decision,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 
@@ -63,6 +100,7 @@ type StepNode struct {
 type OplogEntry struct {
 	Op        OpKind    `json:"op"`
 	Node      *StepNode `json:"node,omitempty"`
+	Decision  *Decision `json:"decision,omitempty"`
 	TargetID  string    `json:"target_id,omitempty"`
 	Branch    string    `json:"branch"`
 	Timestamp time.Time `json:"timestamp"`
@@ -83,6 +121,7 @@ type FileStore struct {
 	children     map[string][]string
 	branches     map[string]string
 	order        []string
+	decisions    []DecisionRecord
 	activeBranch string
 }
 
@@ -150,10 +189,16 @@ func (s *FileStore) AppendNode(node StepNode) (StepNode, error) {
 	if node.CreatedAt.IsZero() {
 		node.CreatedAt = time.Now().UTC()
 	}
+	normDecision, err := normalizeDecision(node.Decision, node.CreatedAt)
+	if err != nil {
+		return StepNode{}, err
+	}
+	node.Decision = normDecision
 
 	entry := OplogEntry{
 		Op:        OpStep,
 		Node:      &node,
+		Decision:  normDecision,
 		Branch:    node.Branch,
 		Timestamp: node.CreatedAt,
 	}
@@ -178,6 +223,11 @@ func (s *FileStore) Get(id string) (StepNode, error) {
 
 // Fork creates a new branch rooted at fromID (sharing its SnapshotID) and switches activeBranch.
 func (s *FileStore) Fork(fromID, newBranch string) (StepNode, error) {
+	return s.ForkWithDecision(fromID, newBranch, nil)
+}
+
+// ForkWithDecision creates a new branch rooted at fromID with an optional Decision record.
+func (s *FileStore) ForkWithDecision(fromID, newBranch string, decision *Decision) (StepNode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -197,6 +247,10 @@ func (s *FileStore) Fork(fromID, newBranch string) (StepNode, error) {
 		return StepNode{}, err
 	}
 	now := time.Now().UTC()
+	normDecision, err := normalizeDecision(decision, now)
+	if err != nil {
+		return StepNode{}, err
+	}
 	forkNode := StepNode{
 		ID:             id,
 		ParentID:       parent.ID,
@@ -206,12 +260,14 @@ func (s *FileStore) Fork(fromID, newBranch string) (StepNode, error) {
 		SessionID:      parent.SessionID,
 		TraceID:        parent.TraceID,
 		Note:           fmt.Sprintf("forked from %s (%s)", parent.ID, parent.Branch),
+		Decision:       normDecision,
 		CreatedAt:      now,
 	}
 
 	entry := OplogEntry{
 		Op:        OpFork,
 		Node:      &forkNode,
+		Decision:  normDecision,
 		TargetID:  parent.ID,
 		Branch:    newBranch,
 		Timestamp: now,
@@ -225,6 +281,12 @@ func (s *FileStore) Fork(fromID, newBranch string) (StepNode, error) {
 
 // Rewind moves the active branch head to targetID and appends an OpRewind entry to oplog.jsonl.
 func (s *FileStore) Rewind(targetID string) (StepNode, error) {
+	return s.RewindWithDecision(targetID, nil)
+}
+
+// RewindWithDecision moves the active branch head to targetID and optionally records
+// the user decision that triggered the rewind in oplog.jsonl.
+func (s *FileStore) RewindWithDecision(targetID string, decision *Decision) (StepNode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -233,11 +295,18 @@ func (s *FileStore) Rewind(targetID string) (StepNode, error) {
 		return StepNode{}, fmt.Errorf("%w: %s", ErrNotFound, targetID)
 	}
 
+	now := time.Now().UTC()
+	normDecision, err := normalizeDecision(decision, now)
+	if err != nil {
+		return StepNode{}, err
+	}
+
 	entry := OplogEntry{
 		Op:        OpRewind,
+		Decision:  normDecision,
 		TargetID:  target.ID,
 		Branch:    target.Branch,
-		Timestamp: time.Now().UTC(),
+		Timestamp: now,
 	}
 	if err := s.writeEntry(entry); err != nil {
 		return StepNode{}, err
@@ -314,6 +383,105 @@ func (s *FileStore) Children(id string) ([]StepNode, error) {
 		out = append(out, s.nodes[cid])
 	}
 	return out, nil
+}
+
+// Decisions returns recorded decisions in chronological order. If branch is
+// non-empty, only decisions on that branch's ancestor chain (plus any global
+// decisions) are returned.
+func (s *FileStore) Decisions(branch string) []DecisionRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if branch == "" {
+		out := make([]DecisionRecord, len(s.decisions))
+		for i, rec := range s.decisions {
+			out[i] = cloneDecisionRecord(rec)
+		}
+		return out
+	}
+
+	ancSet := make(map[string]bool)
+	if headID, ok := s.branches[branch]; ok {
+		if anc, err := s.ancestorsLocked(headID); err == nil {
+			for _, n := range anc {
+				ancSet[n.ID] = true
+			}
+		}
+	}
+
+	var out []DecisionRecord
+	for _, rec := range s.decisions {
+		if rec.Decision.Scope == DecisionScopeGlobal {
+			out = append(out, cloneDecisionRecord(rec))
+			continue
+		}
+		if rec.Op == OpRewind {
+			if rec.Branch == branch {
+				out = append(out, cloneDecisionRecord(rec))
+			}
+			continue
+		}
+		if ancSet[rec.StepID] {
+			out = append(out, cloneDecisionRecord(rec))
+		}
+	}
+	return out
+}
+
+// DecisionsInRange returns decisions recorded along the causal path from baseID
+// (exclusive) to targetID (inclusive), including rewinds touching that range.
+// When includeGlobal is true, all global-scoped decisions are also included so
+// downstream handoffs retain cross-branch user constraints.
+func (s *FileStore) DecisionsInRange(baseID, targetID string, includeGlobal bool) []DecisionRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rangeSet := make(map[string]bool)
+	var targetBranch string
+	if targetID != "" {
+		if tn, ok := s.nodes[targetID]; ok {
+			targetBranch = tn.Branch
+		}
+		if anc, err := s.ancestorsLocked(targetID); err == nil {
+			counting := baseID == ""
+			for _, n := range anc {
+				if n.ID == baseID {
+					counting = true
+					continue
+				}
+				if counting {
+					rangeSet[n.ID] = true
+				}
+			}
+		}
+	}
+
+	var baseTime time.Time
+	if baseID != "" {
+		if bn, ok := s.nodes[baseID]; ok {
+			baseTime = bn.CreatedAt
+		}
+	}
+
+	var out []DecisionRecord
+	for _, rec := range s.decisions {
+		if includeGlobal && rec.Decision.Scope == DecisionScopeGlobal {
+			out = append(out, cloneDecisionRecord(rec))
+			continue
+		}
+		if rec.Op == OpRewind {
+			if (targetBranch == "" || rec.Branch == targetBranch) &&
+				(rangeSet[rec.StepID] || (baseID != "" && rec.StepID == baseID)) &&
+				(baseTime.IsZero() || !rec.Timestamp.Before(baseTime)) {
+				out = append(out, cloneDecisionRecord(rec))
+			}
+			continue
+		}
+		if rangeSet[rec.StepID] {
+			out = append(out, cloneDecisionRecord(rec))
+		}
+	}
+	return out
 }
 
 // TreeFormat selects the output format for RenderTree.
@@ -600,7 +768,22 @@ func formatNodeLabel(n StepNode, isHead bool) string {
 	if n.Note != "" {
 		fmt.Fprintf(&b, " %q", n.Note)
 	}
+	if n.Decision != nil && !n.Decision.IsEmpty() {
+		tag := "decision"
+		if n.Decision.Scope == DecisionScopeGlobal {
+			tag = "decision/global"
+		}
+		fmt.Fprintf(&b, " [%s: %s]", tag, truncateLabel(n.Decision.Choice, 48))
+	}
 	return b.String()
+}
+
+func truncateLabel(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max || max < 4 {
+		return string(r)
+	}
+	return string(r[:max-3]) + "..."
 }
 
 func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
@@ -682,6 +865,10 @@ func (s *FileStore) applyEntry(entry OplogEntry) {
 			return
 		}
 		n := *entry.Node
+		if n.Decision == nil && entry.Decision != nil {
+			d := cloneDecision(*entry.Decision)
+			n.Decision = &d
+		}
 		s.nodes[n.ID] = n
 		s.order = append(s.order, n.ID)
 		if n.ParentID != "" {
@@ -689,10 +876,32 @@ func (s *FileStore) applyEntry(entry OplogEntry) {
 		}
 		s.branches[n.Branch] = n.ID
 		s.activeBranch = n.Branch
+		if n.Decision != nil && !n.Decision.IsEmpty() {
+			ts := entry.Timestamp
+			if ts.IsZero() {
+				ts = n.CreatedAt
+			}
+			s.decisions = append(s.decisions, DecisionRecord{
+				Op:        entry.Op,
+				StepID:    n.ID,
+				Branch:    n.Branch,
+				Decision:  cloneDecision(*n.Decision),
+				Timestamp: ts,
+			})
+		}
 	case OpRewind:
 		if entry.TargetID != "" && entry.Branch != "" {
 			s.branches[entry.Branch] = entry.TargetID
 			s.activeBranch = entry.Branch
+		}
+		if entry.Decision != nil && !entry.Decision.IsEmpty() {
+			s.decisions = append(s.decisions, DecisionRecord{
+				Op:        OpRewind,
+				StepID:    entry.TargetID,
+				Branch:    entry.Branch,
+				Decision:  cloneDecision(*entry.Decision),
+				Timestamp: entry.Timestamp,
+			})
 		}
 	case OpVerify:
 		if entry.TargetID != "" {
@@ -705,6 +914,61 @@ func (s *FileStore) applyEntry(entry OplogEntry) {
 			}
 		}
 	}
+}
+
+func normalizeDecision(d *Decision, fallbackTime time.Time) (*Decision, error) {
+	if d == nil {
+		return nil, nil
+	}
+	choice := strings.TrimSpace(d.Choice)
+	if choice == "" {
+		return nil, nil
+	}
+	scope := DecisionScope(strings.ToLower(strings.TrimSpace(string(d.Scope))))
+	if scope == "" {
+		scope = DecisionScopeBranch
+	}
+	if scope != DecisionScopeBranch && scope != DecisionScopeGlobal {
+		return nil, fmt.Errorf("%w: %q (expected branch or global)", ErrInvalidDecisionScope, d.Scope)
+	}
+	decidedBy := strings.TrimSpace(d.DecidedBy)
+	if decidedBy == "" {
+		decidedBy = "user"
+	}
+	var rejected []string
+	for _, r := range d.Rejected {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			rejected = append(rejected, trimmed)
+		}
+	}
+	decidedAt := d.DecidedAt
+	if decidedAt.IsZero() {
+		decidedAt = fallbackTime
+	}
+	out := &Decision{
+		Question:  strings.TrimSpace(d.Question),
+		Choice:    choice,
+		Rejected:  rejected,
+		Rationale: strings.TrimSpace(d.Rationale),
+		Scope:     scope,
+		DecidedBy: decidedBy,
+		DecidedAt: decidedAt,
+	}
+	return out, nil
+}
+
+func cloneDecision(d Decision) Decision {
+	if len(d.Rejected) > 0 {
+		rej := make([]string, len(d.Rejected))
+		copy(rej, d.Rejected)
+		d.Rejected = rej
+	}
+	return d
+}
+
+func cloneDecisionRecord(rec DecisionRecord) DecisionRecord {
+	rec.Decision = cloneDecision(rec.Decision)
+	return rec
 }
 
 func validateBranch(branch string) error {

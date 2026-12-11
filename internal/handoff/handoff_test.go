@@ -216,3 +216,129 @@ func TestBuildSummary_CommitAndPRMarkdown(t *testing.T) {
 		t.Fatalf("unexpected PR markdown:\n%s", prMD)
 	}
 }
+
+func TestDecisionsInHandoffAndCommitSummary(t *testing.T) {
+	ws := t.TempDir()
+	srcFile := filepath.Join(ws, "app.go")
+	if err := os.WriteFile(srcFile, []byte("package app\n\nfunc Main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayStore, err := replay.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truthStore, err := truth.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-checkpoint global decision.
+	snap0, err := snapStore.Create("snap_0", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dagStore.AppendNode(dag.StepNode{
+		SnapshotID: snap0.ID,
+		Note:       "init",
+		Decision: &dag.Decision{
+			Choice:    "Never introduce CGO",
+			Rejected:  []string{"sqlite-cgo"},
+			Rationale: "Keep single static darwin/arm64 binary",
+			Scope:     dag.DecisionScopeGlobal,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Checkpoint baseline.
+	snap1, err := snapStore.Create("snap_1", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpNode, err := dagStore.AppendNode(dag.StepNode{SnapshotID: snap1.ID, Note: "post-commit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Intra-commit step with branch decision.
+	if err := os.WriteFile(srcFile, []byte("package app\n\nfunc Main() {}\nfunc Decide() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := snapStore.Create("snap_2", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step2, err := dagStore.AppendNode(dag.StepNode{
+		SnapshotID: snap2.ID,
+		Note:       "add Decide",
+		Decision: &dag.Decision{
+			Question:  "How to store user decisions?",
+			Choice:    "First-class Decision field on StepNode",
+			Rejected:  []string{"ad-hoc Note text"},
+			Rationale: "Structured handoff and commit message generation",
+			Scope:     dag.DecisionScopeBranch,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Handoff should include BOTH pre-checkpoint global decision and intra-commit decision.
+	pack, err := Build(context.Background(), BuildOptions{
+		BaseNode:    cpNode,
+		TargetNode:  step2,
+		DAGStore:    dagStore,
+		SnapStore:   snapStore,
+		ReplayStore: replayStore,
+		TruthStore:  truthStore,
+	})
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(pack.Decisions) != 2 {
+		t.Fatalf("expected 2 handoff decisions (global + branch), got %d: %+v", len(pack.Decisions), pack.Decisions)
+	}
+	md := RenderMarkdown(pack)
+	if !strings.Contains(md, "## User Decisions") ||
+		!strings.Contains(md, "Never introduce CGO") ||
+		!strings.Contains(md, "First-class Decision field on StepNode") {
+		t.Fatalf("unexpected handoff markdown:\n%s", md)
+	}
+
+	// CommitSummary should include only the intra-commit decision (not pre-checkpoint global).
+	sum, err := BuildSummary(context.Background(), SummarizeOptions{
+		BaseNode:    cpNode,
+		TargetNode:  step2,
+		DAGStore:    dagStore,
+		SnapStore:   snapStore,
+		ReplayStore: replayStore,
+		TruthStore:  truthStore,
+	})
+	if err != nil {
+		t.Fatalf("BuildSummary failed: %v", err)
+	}
+	if len(sum.Decisions) != 1 {
+		t.Fatalf("expected 1 intra-commit decision in summary, got %d: %+v", len(sum.Decisions), sum.Decisions)
+	}
+
+	commitMsg := RenderCommitMessage(sum)
+	if !strings.Contains(commitMsg, "Decisions:") ||
+		!strings.Contains(commitMsg, "First-class Decision field on StepNode") ||
+		strings.Contains(commitMsg, "Never introduce CGO") {
+		t.Fatalf("unexpected commit message:\n%s", commitMsg)
+	}
+
+	prMD := RenderPRMarkdown(sum)
+	if !strings.Contains(prMD, "### Decisions") || !strings.Contains(prMD, "ad-hoc Note text") {
+		t.Fatalf("unexpected PR markdown:\n%s", prMD)
+	}
+}

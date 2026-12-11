@@ -307,3 +307,117 @@ func TestFileStore_Status(t *testing.T) {
 		t.Fatalf("expected steps_since_checkpoint=2 and last_green_id=s1, got %+v", st)
 	}
 }
+
+func TestFileStore_DecisionsPersistenceAndScoping(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s1, err := store.AppendNode(StepNode{
+		ID:         "s1",
+		SnapshotID: "snap_1",
+		Note:       "baseline",
+		Decision: &Decision{
+			Question:  "CGO policy",
+			Choice:    "Keep core pure Go without CGO",
+			Rejected:  []string{"mattn/go-sqlite3"},
+			Rationale: "Zero external runtime dependency on darwin/arm64",
+			Scope:     DecisionScopeGlobal,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendNode with global decision failed: %v", err)
+	}
+	if s1.Decision == nil || s1.Decision.DecidedBy != "user" || s1.Decision.Scope != DecisionScopeGlobal {
+		t.Fatalf("unexpected normalized decision: %+v", s1.Decision)
+	}
+
+	// Invalid scope should fail.
+	if _, err := store.AppendNode(StepNode{
+		ID:         "s_bad",
+		SnapshotID: "snap_bad",
+		Decision:   &Decision{Choice: "x", Scope: "invalid"},
+	}); !errors.Is(err, ErrInvalidDecisionScope) {
+		t.Fatalf("expected ErrInvalidDecisionScope, got %v", err)
+	}
+
+	cp, err := store.AppendNode(StepNode{ID: "cp1", SnapshotID: "snap_cp", Note: "post-commit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	forkNode, err := store.ForkWithDecision(cp.ID, "exp-a", &Decision{
+		Choice:    "Use JSONL oplog",
+		Rejected:  []string{"embedded kv"},
+		Rationale: "Human-readable and append-only",
+		Scope:     DecisionScopeBranch,
+	})
+	if err != nil {
+		t.Fatalf("ForkWithDecision failed: %v", err)
+	}
+
+	if _, err := store.RewindWithDecision(cp.ID, &Decision{
+		Choice:    "Drop exp-a and return to baseline",
+		Rationale: "Simpler patch on main",
+		Scope:     DecisionScopeBranch,
+	}); err != nil {
+		t.Fatalf("RewindWithDecision failed: %v", err)
+	}
+
+	sMain, err := store.AppendNode(StepNode{
+		ID:         "s_main",
+		Branch:     DefaultBranch,
+		SnapshotID: "snap_main",
+		Note:       "main impl",
+		Decision: &Decision{
+			Choice:    "Attach Decision as first-class field on StepNode",
+			Rejected:  []string{"reuse Claim only"},
+			Rationale: "Direct causal provenance on tree and commit summary",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload from disk and verify decisions survive round-trip.
+	reloaded, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	all := reloaded.Decisions("")
+	if len(all) != 4 {
+		t.Fatalf("expected 4 total decisions after reload, got %d: %+v", len(all), all)
+	}
+
+	// Branch query on exp-a should include global s1 + exp-a fork decision, but not s_main.
+	expDecisions := reloaded.Decisions("exp-a")
+	if len(expDecisions) != 2 {
+		t.Fatalf("expected 2 decisions for exp-a (global + fork), got %d: %+v", len(expDecisions), expDecisions)
+	}
+	if expDecisions[0].StepID != s1.ID || expDecisions[1].StepID != forkNode.ID {
+		t.Fatalf("unexpected exp-a decisions: %+v", expDecisions)
+	}
+
+	// Range query for commit summary (includeGlobal=false) excludes pre-checkpoint s1.
+	commitRange := reloaded.DecisionsInRange(cp.ID, sMain.ID, false)
+	if len(commitRange) != 2 {
+		t.Fatalf("expected 2 decisions in commit range (rewind + s_main), got %d: %+v", len(commitRange), commitRange)
+	}
+
+	// Range query for handoff (includeGlobal=true) retains pre-checkpoint global decision s1.
+	handoffRange := reloaded.DecisionsInRange(cp.ID, sMain.ID, true)
+	if len(handoffRange) != 3 {
+		t.Fatalf("expected 3 decisions in handoff range (global + rewind + s_main), got %d: %+v", len(handoffRange), handoffRange)
+	}
+
+	ascii, err := reloaded.RenderTree(TreeASCII)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ascii, "[decision/global:") || !strings.Contains(ascii, "[decision:") {
+		t.Fatalf("expected decision badges in ASCII tree:\n%s", ascii)
+	}
+}

@@ -199,6 +199,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			TraceID:        strArg(args, "trace_id"),
 			Note:           strArg(args, "note"),
 			Verified:       boolArg(args, "green"),
+			Decision:       decisionArg(args),
 		})
 		if err != nil {
 			return errorResult(err)
@@ -217,7 +218,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 				return errorResult(fmt.Errorf("no verified/green step found on active timeline"))
 			}
 		}
-		node, err := dagStore.Rewind(target)
+		node, err := dagStore.RewindWithDecision(target, decisionArg(args))
 		if err != nil {
 			return errorResult(err)
 		}
@@ -235,7 +236,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		if err != nil {
 			return errorResult(err)
 		}
-		forked, err := dagStore.Fork(fromNode.ID, strArg(args, "branch"))
+		forked, err := dagStore.ForkWithDecision(fromNode.ID, strArg(args, "branch"), decisionArg(args))
 		if err != nil {
 			return errorResult(err)
 		}
@@ -340,6 +341,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 				SnapshotID: snapInfo.ID,
 				GitRef:     snapInfo.GitRef,
 				Note:       note,
+				Decision:   decisionArg(args),
 			})
 			if err != nil {
 				return errorResult(err)
@@ -449,6 +451,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		pack, err := handoff.Build(ctx, handoff.BuildOptions{
 			BaseNode:    baseNode,
 			TargetNode:  targetNode,
+			DAGStore:    dagStore,
 			SnapStore:   snapStore,
 			ReplayStore: replayStore,
 			TruthStore:  truthStore,
@@ -763,6 +766,42 @@ func strSliceArg(args map[string]any, key string) []string {
 	}
 }
 
+func decisionArg(args map[string]any) *dag.Decision {
+	raw, ok := args["decision"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		return &dag.Decision{
+			Question:  strArg(args, "question"),
+			Choice:    v,
+			Rejected:  strSliceArg(args, "rejected"),
+			Rationale: strArg(args, "rationale"),
+			Scope:     dag.DecisionScope(strArg(args, "decision_scope")),
+			DecidedBy: strArg(args, "decided_by"),
+		}
+	case map[string]any:
+		choice := strArg(v, "choice")
+		if strings.TrimSpace(choice) == "" {
+			return nil
+		}
+		return &dag.Decision{
+			Question:  strArg(v, "question"),
+			Choice:    choice,
+			Rejected:  strSliceArg(v, "rejected"),
+			Rationale: strArg(v, "rationale"),
+			Scope:     dag.DecisionScope(strArg(v, "scope")),
+			DecidedBy: strArg(v, "decided_by"),
+		}
+	default:
+		return nil
+	}
+}
+
 func textResult(text string) toolResult {
 	return toolResult{Content: []toolContent{{Type: "text", Text: text}}}
 }
@@ -784,6 +823,23 @@ func errorResult(err error) toolResult {
 
 func toolDefinitions() []toolDef {
 	wsProp := map[string]any{"type": "string", "description": "Workspace directory (defaults to server root)"}
+	decisionProp := map[string]any{
+		"description": "Optional user decision (string shorthand for choice, or object {question, choice, rejected, rationale, scope, decided_by})",
+		"oneOf": []map[string]any{
+			{"type": "string"},
+			{
+				"type": "object",
+				"properties": map[string]any{
+					"question":   map[string]any{"type": "string"},
+					"choice":     map[string]any{"type": "string"},
+					"rejected":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"rationale":  map[string]any{"type": "string"},
+					"scope":      map[string]any{"type": "string", "enum": []string{"branch", "global"}},
+					"decided_by": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
 	return []toolDef{
 		{
 			Name:        "rewit_step",
@@ -798,6 +854,7 @@ func toolDefinitions() []toolDef {
 					"session_id": map[string]any{"type": "string"},
 					"trace_id":   map[string]any{"type": "string"},
 					"green":      map[string]any{"type": "boolean"},
+					"decision":   decisionProp,
 				},
 			},
 		},
@@ -810,6 +867,7 @@ func toolDefinitions() []toolDef {
 					"workspace":  wsProp,
 					"target":     map[string]any{"type": "string", "description": "Step ID to rewind to"},
 					"last_green": map[string]any{"type": "boolean", "description": "Rewind to most recent verified/green step"},
+					"decision":   decisionProp,
 				},
 			},
 		},
@@ -823,6 +881,7 @@ func toolDefinitions() []toolDef {
 					"workspace": wsProp,
 					"from":      map[string]any{"type": "string"},
 					"branch":    map[string]any{"type": "string"},
+					"decision":  decisionProp,
 				},
 			},
 		},
@@ -969,6 +1028,7 @@ func toolDefinitions() []toolDef {
 					"base":      map[string]any{"type": "string"},
 					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"note":      map[string]any{"type": "string"},
+					"decision":  decisionProp,
 					"no_step":   map[string]any{"type": "boolean"},
 					"dry_run":   map[string]any{"type": "boolean"},
 				},

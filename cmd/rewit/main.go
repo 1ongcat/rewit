@@ -324,6 +324,40 @@ func parseOptions(raw string) snapshot.Options {
 	return snapshot.Options{Ignore: ignore}
 }
 
+type decisionFlags struct {
+	choice    *string
+	question  *string
+	rejected  *string
+	rationale *string
+	scope     *string
+	decidedBy *string
+}
+
+func bindDecisionFlags(fs *flag.FlagSet) *decisionFlags {
+	return &decisionFlags{
+		choice:    fs.String("decision", "", "user decision choice recorded on this causal transition"),
+		question:  fs.String("question", "", "optional question/dilemma for the recorded decision"),
+		rejected:  fs.String("rejected", "", "comma-separated rejected alternatives for the decision"),
+		rationale: fs.String("rationale", "", "optional rationale for the recorded decision"),
+		scope:     fs.String("decision-scope", "branch", "decision scope: branch | global"),
+		decidedBy: fs.String("decided-by", "user", "decision actor: user | agent"),
+	}
+}
+
+func (df *decisionFlags) build() *dag.Decision {
+	if df == nil || strings.TrimSpace(*df.choice) == "" {
+		return nil
+	}
+	return &dag.Decision{
+		Question:  *df.question,
+		Choice:    *df.choice,
+		Rejected:  splitCSV(*df.rejected),
+		Rationale: *df.rationale,
+		Scope:     dag.DecisionScope(*df.scope),
+		DecidedBy: *df.decidedBy,
+	}
+}
+
 func runStep(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("step", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -334,6 +368,7 @@ func runStep(args []string, stdout, stderr io.Writer) error {
 	traceID := fs.String("trace", "", "trace ID")
 	note := fs.String("note", "", "step note")
 	green := fs.Bool("green", false, "mark step as verified/green safe-point")
+	df := bindDecisionFlags(fs)
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -364,6 +399,7 @@ func runStep(args []string, stdout, stderr io.Writer) error {
 		TraceID:        *traceID,
 		Note:           *note,
 		Verified:       *green,
+		Decision:       df.build(),
 	})
 	if err != nil {
 		return err
@@ -380,6 +416,7 @@ func runRewind(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
 	lastGreen := fs.Bool("last-green", false, "rewind to the most recent verified/green step on the active timeline")
+	df := bindDecisionFlags(fs)
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -408,7 +445,7 @@ func runRewind(args []string, stdout, stderr io.Writer) error {
 		targetID = fs.Arg(0)
 	}
 
-	target, err := dagStore.Rewind(targetID)
+	target, err := dagStore.RewindWithDecision(targetID, df.build())
 	if err != nil {
 		return err
 	}
@@ -427,6 +464,7 @@ func runFork(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
 	forkDir := fs.String("dir", "", "optional APFS clone destination directory for parallel worktree")
+	df := bindDecisionFlags(fs)
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -440,7 +478,7 @@ func runFork(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	forkNode, err := dagStore.Fork(fs.Arg(0), fs.Arg(1))
+	forkNode, err := dagStore.ForkWithDecision(fs.Arg(0), fs.Arg(1), df.build())
 	if err != nil {
 		return err
 	}
@@ -466,6 +504,7 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 	ws := fs.String("C", ".", "workspace directory")
 	branch := fs.String("branch", "", "branch name (defaults to active branch)")
 	all := fs.Bool("all", false, "list all nodes across branches in append order")
+	onlyDecisions := fs.Bool("decisions", false, "list recorded user decisions instead of raw steps")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -481,6 +520,28 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 	} else if targetBranch == "" {
 		_, active := dagStore.Branches()
 		targetBranch = active
+	}
+
+	if *onlyDecisions {
+		recs := dagStore.Decisions(targetBranch)
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(recs)
+		}
+		for _, rec := range recs {
+			scope := rec.Decision.Scope
+			if scope == "" {
+				scope = dag.DecisionScopeBranch
+			}
+			line := fmt.Sprintf("%s\t[%s]\top=%s\tbranch=%s\tchoice=%q", rec.StepID, scope, rec.Op, rec.Branch, rec.Decision.Choice)
+			if len(rec.Decision.Rejected) > 0 {
+				line += fmt.Sprintf("\trejected=%q", strings.Join(rec.Decision.Rejected, ","))
+			}
+			if rec.Decision.Rationale != "" {
+				line += fmt.Sprintf("\trationale=%q", rec.Decision.Rationale)
+			}
+			fmt.Fprintln(stdout, line)
+		}
+		return nil
 	}
 
 	nodes, err := dagStore.Log(targetBranch)
@@ -505,10 +566,14 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 		if n.Verified {
 			greenTag = "\t[green]"
 		}
+		decisionTag := ""
+		if n.Decision != nil && !n.Decision.IsEmpty() {
+			decisionTag = fmt.Sprintf("\tdecision=%q", n.Decision.Choice)
+		}
 		if n.GitRef != "" {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, greenTag, n.Note)
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
 		} else {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, greenTag, n.Note)
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
 		}
 	}
 	return nil
@@ -1213,6 +1278,7 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 	pack, err := handoff.Build(context.Background(), handoff.BuildOptions{
 		BaseNode:       baseNode,
 		TargetNode:     targetNode,
+		DAGStore:       dagStore,
 		SnapStore:      snapStore,
 		ReplayStore:    replayStore,
 		TruthStore:     truthStore,
@@ -1376,6 +1442,7 @@ func runApply(args []string, stdout, stderr io.Writer) error {
 	pathsFlag := fs.String("path", "", "comma-separated relative paths or prefixes to apply")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	note := fs.String("note", "", "optional step note")
+	df := bindDecisionFlags(fs)
 	noStep := fs.Bool("no-step", false, "do not record a new causal step after applying")
 	dryRun := fs.Bool("dry-run", false, "preview net file deltas without modifying workspace")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -1444,6 +1511,7 @@ func runApply(args []string, stdout, stderr io.Writer) error {
 			SnapshotID: snapInfo.ID,
 			GitRef:     snapInfo.GitRef,
 			Note:       stepNote,
+			Decision:   df.build(),
 		})
 		if err != nil {
 			return err

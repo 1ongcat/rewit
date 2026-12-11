@@ -301,3 +301,62 @@ func TestServer_Status(t *testing.T) {
 		t.Fatalf("unexpected rewit_status result: %+v", stResp.Result)
 	}
 }
+
+func TestServer_DecisionsEndToEnd(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "a.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	var out bytes.Buffer
+	reqs1 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_checkpoint","arguments":{"note":"post-commit"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"choose-arch","decision":{"question":"storage","choice":"JSONL oplog","rejected":["sqlite"],"rationale":"zero CGO","scope":"global"}}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs1), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(f, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	reqs2 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"tweak","decision":"Keep API backwards compatible"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_handoff","arguments":{"format":"markdown"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rewit_summarize","arguments":{"format":"commit"}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs2), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+
+	var handoffResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &handoffResp); err != nil {
+		t.Fatal(err)
+	}
+	if handoffResp.Result.IsError ||
+		!strings.Contains(handoffResp.Result.Content[0].Text, "JSONL oplog") ||
+		!strings.Contains(handoffResp.Result.Content[0].Text, "Keep API backwards compatible") {
+		t.Fatalf("unexpected rewit_handoff output: %+v", handoffResp.Result)
+	}
+
+	var sumResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &sumResp); err != nil {
+		t.Fatal(err)
+	}
+	if sumResp.Result.IsError ||
+		!strings.Contains(sumResp.Result.Content[0].Text, "Decisions:") ||
+		!strings.Contains(sumResp.Result.Content[0].Text, "JSONL oplog") {
+		t.Fatalf("unexpected rewit_summarize output: %+v", sumResp.Result)
+	}
+}

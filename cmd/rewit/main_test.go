@@ -865,3 +865,67 @@ func TestCLI_StatusAndLogCheckpointBoundary(t *testing.T) {
 		t.Fatalf("unexpected status result: %+v", st)
 	}
 }
+
+func TestCLI_DecisionsWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(f, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"checkpoint", "-C", ws, "-note", "post-commit"}, &out, &errBuf); err != nil {
+		t.Fatalf("checkpoint failed: %v (%s)", err, errBuf.String())
+	}
+
+	if err := os.WriteFile(f, []byte("package main\n\nfunc main() { println(\"ok\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{
+		"step", "-C", ws,
+		"-note", "implement decision",
+		"-question", "How to record user decisions?",
+		"-decision", "First-class Decision on StepNode",
+		"-rejected", "note-only,claim-only",
+		"-rationale", "Structured tree, handoff, and commit message",
+		"-decision-scope", "global",
+		"-json",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("step with decision failed: %v (%s)", err, errBuf.String())
+	}
+	var stepNode dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &stepNode); err != nil {
+		t.Fatalf("decode step json: %v", err)
+	}
+	if stepNode.Decision == nil || stepNode.Decision.Choice != "First-class Decision on StepNode" || stepNode.Decision.Scope != dag.DecisionScopeGlobal {
+		t.Fatalf("unexpected step decision: %+v", stepNode.Decision)
+	}
+
+	// log -decisions should list the recorded decision.
+	out.Reset()
+	if err := run([]string{"log", "-C", ws, "-decisions"}, &out, &errBuf); err != nil {
+		t.Fatalf("log -decisions failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "[global]") || !strings.Contains(out.String(), "First-class Decision on StepNode") {
+		t.Fatalf("unexpected log -decisions output:\n%s", out.String())
+	}
+
+	// summarize -format commit should render Decisions: section for prepare-commit-msg.
+	out.Reset()
+	if err := run([]string{"summarize", "-C", ws, "-format", "commit"}, &out, &errBuf); err != nil {
+		t.Fatalf("summarize failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Decisions:") || !strings.Contains(out.String(), "note-only, claim-only") {
+		t.Fatalf("unexpected summarize commit output:\n%s", out.String())
+	}
+
+	// handoff should render User Decisions section.
+	out.Reset()
+	if err := run([]string{"handoff", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("handoff failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "## User Decisions") || !strings.Contains(out.String(), "First-class Decision on StepNode") {
+		t.Fatalf("unexpected handoff output:\n%s", out.String())
+	}
+}

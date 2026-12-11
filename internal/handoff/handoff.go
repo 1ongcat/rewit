@@ -47,21 +47,23 @@ type NodeRef struct {
 
 // Pack is the complete typed state handoff payload passed between agents.
 type Pack struct {
-	Base         NodeRef            `json:"base"`
-	Target       NodeRef            `json:"target"`
-	Summary      diff.Summary       `json:"summary"`
-	Files        []diff.FileDelta   `json:"files,omitempty"`
-	Symbols      []SymbolDelta      `json:"symbols,omitempty"`
-	ToolChanges  []diff.ToolIODelta `json:"tool_changes,omitempty"`
-	FailedTools  []replay.ToolIO    `json:"failed_tools,omitempty"`
-	ActiveClaims []truth.Claim      `json:"active_claims,omitempty"`
-	GeneratedAt  time.Time          `json:"generated_at"`
+	Base         NodeRef              `json:"base"`
+	Target       NodeRef              `json:"target"`
+	Summary      diff.Summary         `json:"summary"`
+	Files        []diff.FileDelta     `json:"files,omitempty"`
+	Symbols      []SymbolDelta        `json:"symbols,omitempty"`
+	ToolChanges  []diff.ToolIODelta   `json:"tool_changes,omitempty"`
+	FailedTools  []replay.ToolIO      `json:"failed_tools,omitempty"`
+	ActiveClaims []truth.Claim        `json:"active_claims,omitempty"`
+	Decisions    []dag.DecisionRecord `json:"decisions,omitempty"`
+	GeneratedAt  time.Time            `json:"generated_at"`
 }
 
 // BuildOptions configures how a handoff Pack is constructed.
 type BuildOptions struct {
 	BaseNode       dag.StepNode
 	TargetNode     dag.StepNode
+	DAGStore       *dag.FileStore
 	SnapStore      *snapshot.Store
 	ReplayStore    *replay.FileStore
 	TruthStore     *truth.FileStore
@@ -102,6 +104,19 @@ func Build(ctx context.Context, opts BuildOptions) (Pack, error) {
 		activeClaims = opts.TruthStore.List(truth.ClaimActive)
 	}
 
+	var decisions []dag.DecisionRecord
+	if opts.DAGStore != nil {
+		decisions = opts.DAGStore.DecisionsInRange(opts.BaseNode.ID, opts.TargetNode.ID, true)
+	} else if opts.TargetNode.Decision != nil && !opts.TargetNode.Decision.IsEmpty() {
+		decisions = []dag.DecisionRecord{{
+			Op:        dag.OpStep,
+			StepID:    opts.TargetNode.ID,
+			Branch:    opts.TargetNode.Branch,
+			Decision:  *opts.TargetNode.Decision,
+			Timestamp: opts.TargetNode.CreatedAt,
+		}}
+	}
+
 	return Pack{
 		Base: NodeRef{
 			NodeID:     opts.BaseNode.ID,
@@ -123,6 +138,7 @@ func Build(ctx context.Context, opts BuildOptions) (Pack, error) {
 		ToolChanges:  td.ToolChanges,
 		FailedTools:  td.FailedTools,
 		ActiveClaims: activeClaims,
+		Decisions:    decisions,
 		GeneratedAt:  time.Now().UTC(),
 	}, nil
 }
@@ -141,8 +157,29 @@ func RenderMarkdown(p Pack) string {
 		fmt.Fprintf(&b, ", git=`%s`", p.Target.GitRef)
 	}
 	b.WriteString(")\n")
-	fmt.Fprintf(&b, "- **Summary**: +%d ~%d -%d files, %d symbols, %d failed tools, %d active claims\n\n",
-		p.Summary.Added, p.Summary.Modified, p.Summary.Deleted, len(p.Symbols), len(p.FailedTools), len(p.ActiveClaims))
+	fmt.Fprintf(&b, "- **Summary**: +%d ~%d -%d files, %d symbols, %d failed tools, %d active claims, %d decisions\n\n",
+		p.Summary.Added, p.Summary.Modified, p.Summary.Deleted, len(p.Symbols), len(p.FailedTools), len(p.ActiveClaims), len(p.Decisions))
+
+	if len(p.Decisions) > 0 {
+		b.WriteString("## User Decisions\n")
+		for _, rec := range p.Decisions {
+			scope := rec.Decision.Scope
+			if scope == "" {
+				scope = dag.DecisionScopeBranch
+			}
+			fmt.Fprintf(&b, "- **[%s]** `%s` (%s): %s\n", scope, rec.StepID, rec.Op, rec.Decision.Choice)
+			if rec.Decision.Question != "" {
+				fmt.Fprintf(&b, "  - Question: %s\n", rec.Decision.Question)
+			}
+			if len(rec.Decision.Rejected) > 0 {
+				fmt.Fprintf(&b, "  - Rejected: `%s`\n", strings.Join(rec.Decision.Rejected, "`, `"))
+			}
+			if rec.Decision.Rationale != "" {
+				fmt.Fprintf(&b, "  - Rationale: %s\n", rec.Decision.Rationale)
+			}
+		}
+		b.WriteByte('\n')
+	}
 
 	if len(p.Files) > 0 {
 		b.WriteString("## Files\n")

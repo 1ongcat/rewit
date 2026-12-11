@@ -16,13 +16,14 @@ import (
 // CommitSummary distills the intra-commit causal micro-history between Base and
 // Target into a commit-ready or PR-ready summary.
 type CommitSummary struct {
-	Pack             Pack            `json:"pack"`
-	StepsCount       int             `json:"steps_count"`
-	ForkedBranches   []string        `json:"forked_branches,omitempty"`
-	PassedTools      []replay.ToolIO `json:"passed_tools,omitempty"`
-	SupersededClaims []truth.Claim   `json:"superseded_claims,omitempty"`
-	StaleClaims      []truth.Claim   `json:"stale_claims,omitempty"`
-	SuggestedSubject string          `json:"suggested_subject"`
+	Pack             Pack                 `json:"pack"`
+	StepsCount       int                  `json:"steps_count"`
+	ForkedBranches   []string             `json:"forked_branches,omitempty"`
+	PassedTools      []replay.ToolIO      `json:"passed_tools,omitempty"`
+	SupersededClaims []truth.Claim        `json:"superseded_claims,omitempty"`
+	StaleClaims      []truth.Claim        `json:"stale_claims,omitempty"`
+	Decisions        []dag.DecisionRecord `json:"decisions,omitempty"`
+	SuggestedSubject string               `json:"suggested_subject"`
 }
 
 // SummarizeOptions configures BuildSummary.
@@ -44,6 +45,7 @@ func BuildSummary(ctx context.Context, opts SummarizeOptions) (CommitSummary, er
 	pack, err := Build(ctx, BuildOptions{
 		BaseNode:       opts.BaseNode,
 		TargetNode:     opts.TargetNode,
+		DAGStore:       opts.DAGStore,
 		SnapStore:      opts.SnapStore,
 		ReplayStore:    opts.ReplayStore,
 		TruthStore:     opts.TruthStore,
@@ -101,6 +103,11 @@ func BuildSummary(ctx context.Context, opts SummarizeOptions) (CommitSummary, er
 		staleClaims = opts.TruthStore.List(truth.ClaimStale)
 	}
 
+	var decisions []dag.DecisionRecord
+	if opts.DAGStore != nil {
+		decisions = opts.DAGStore.DecisionsInRange(opts.BaseNode.ID, opts.TargetNode.ID, false)
+	}
+
 	subject := strings.TrimSpace(opts.Title)
 	if subject == "" {
 		subject = suggestSubject(pack)
@@ -113,6 +120,7 @@ func BuildSummary(ctx context.Context, opts SummarizeOptions) (CommitSummary, er
 		PassedTools:      passedTools,
 		SupersededClaims: supersededClaims,
 		StaleClaims:      staleClaims,
+		Decisions:        decisions,
 		SuggestedSubject: subject,
 	}, nil
 }
@@ -149,6 +157,21 @@ func RenderCommitMessage(s CommitSummary) string {
 		}
 		if len(s.Pack.Symbols) > limit {
 			fmt.Fprintf(&b, "- ... and %d more symbols\n", len(s.Pack.Symbols)-limit)
+		}
+		b.WriteByte('\n')
+	}
+
+	if len(s.Decisions) > 0 {
+		b.WriteString("Decisions:\n")
+		for _, rec := range s.Decisions {
+			line := rec.Decision.Choice
+			if len(rec.Decision.Rejected) > 0 {
+				line += fmt.Sprintf(" (rejected: %s)", strings.Join(rec.Decision.Rejected, ", "))
+			}
+			if rec.Decision.Rationale != "" {
+				line += " - " + rec.Decision.Rationale
+			}
+			fmt.Fprintf(&b, "- %s\n", line)
 		}
 		b.WriteByte('\n')
 	}
@@ -206,6 +229,21 @@ func RenderPRMarkdown(s CommitSummary) string {
 		b.WriteByte('\n')
 	}
 
+	if len(s.Decisions) > 0 {
+		b.WriteString("Decisions:\n")
+		for _, rec := range s.Decisions {
+			line := rec.Decision.Choice
+			if len(rec.Decision.Rejected) > 0 {
+				line += fmt.Sprintf(" (rejected: %s)", strings.Join(rec.Decision.Rejected, ", "))
+			}
+			if rec.Decision.Rationale != "" {
+				line += " - " + rec.Decision.Rationale
+			}
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
+		b.WriteByte('\n')
+	}
+
 	if len(s.PassedTools) > 0 || len(s.Pack.FailedTools) > 0 {
 		b.WriteString("### Verification\n")
 		for _, t := range dedupeToolCommands(s.PassedTools) {
@@ -213,6 +251,25 @@ func RenderPRMarkdown(s CommitSummary) string {
 		}
 		for _, t := range dedupeToolCommands(s.Pack.FailedTools) {
 			fmt.Fprintf(&b, "- FAIL: `%s`\n", t)
+		}
+		b.WriteByte('\n')
+	}
+
+	if len(s.Decisions) > 0 {
+		b.WriteString("### Decisions\n")
+		for _, rec := range s.Decisions {
+			scope := rec.Decision.Scope
+			if scope == "" {
+				scope = dag.DecisionScopeBranch
+			}
+			fmt.Fprintf(&b, "- **[%s]** %s", scope, rec.Decision.Choice)
+			if len(rec.Decision.Rejected) > 0 {
+				fmt.Fprintf(&b, " (rejected: `%s`)", strings.Join(rec.Decision.Rejected, "`, `"))
+			}
+			if rec.Decision.Rationale != "" {
+				fmt.Fprintf(&b, " — %s", rec.Decision.Rationale)
+			}
+			b.WriteByte('\n')
 		}
 		b.WriteByte('\n')
 	}
