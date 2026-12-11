@@ -76,6 +76,10 @@ rewit step -C /path/to/ws -conv <conversation_id> -session <session_id> -note "b
 rewit log -C /path/to/ws
 rewit log -C /path/to/ws -all
 
+# 輸出因果時間線樹狀圖（預設純 7-bit ASCII，步驟間自動留空行；可選 mermaid 匯出）
+rewit tree -C /path/to/ws
+rewit tree -C /path/to/ws -format mermaid -o timeline.mmd
+
 # 時光倒流：將工作區檔案還原至指定 step（保留 .git 與 .rewit）
 rewit rewind -C /path/to/ws <step_id>
 

@@ -46,11 +46,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runDiff(args[1:], stdout, stderr)
 	case "truth":
 		return runTruth(args[1:], stdout, stderr)
+	case "tree":
+		return runTree(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree)", args[0])
 	}
 }
 
@@ -62,6 +64,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  rewind      rewind timeline head and restore workspace from snapshot")
 	fmt.Fprintln(w, "  fork        fork a new branch from a historical step")
 	fmt.Fprintln(w, "  log         inspect causal timeline nodes")
+	fmt.Fprintln(w, "  tree        render causal DAG as ASCII tree or Mermaid diagram")
 	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
@@ -615,4 +618,33 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("rewit truth: unknown action %q", sub)
 	}
+}
+
+func runTree(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("tree", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	format := fs.String("format", "ascii", "tree format: ascii | mermaid")
+	outFile := fs.String("o", "", "optional output file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	rendered, err := dagStore.RenderTree(dag.TreeFormat(*format))
+	if err != nil {
+		return err
+	}
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, []byte(rendered), 0o644); err != nil {
+			return fmt.Errorf("rewit tree: write %s: %w", *outFile, err)
+		}
+		fmt.Fprintf(stdout, "wrote %s tree to %s\n", *format, *outFile)
+		return nil
+	}
+	fmt.Fprint(stdout, rendered)
+	return nil
 }

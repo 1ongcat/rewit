@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"rewit/internal/dag"
@@ -311,5 +312,47 @@ func TestCLI_TruthWorkflow(t *testing.T) {
 	}
 	if len(gcRep.Reachable) != 1 || len(gcRep.Collected) != 1 {
 		t.Fatalf("unexpected gc report: %+v", gcRep)
+	}
+}
+
+func TestCLI_TreeWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "first", "-json"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	var s1 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s1); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"fork", "-C", ws, s1.ID, "alt"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"tree", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("tree ascii failed: %v", err)
+	}
+	if !strings.Contains(out.String(), s1.ID) || !strings.Contains(out.String(), "*HEAD") {
+		t.Fatalf("unexpected tree output:\n%s", out.String())
+	}
+
+	mmdPath := filepath.Join(t.TempDir(), "timeline.mmd")
+	out.Reset()
+	if err := run([]string{"tree", "-C", ws, "-format", "mermaid", "-o", mmdPath}, &out, &errBuf); err != nil {
+		t.Fatalf("tree mermaid export failed: %v", err)
+	}
+	data, err := os.ReadFile(mmdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(data), "flowchart TD\n") {
+		t.Fatalf("unexpected mermaid file:\n%s", data)
 	}
 }

@@ -2,6 +2,7 @@ package dag
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -156,5 +157,50 @@ func TestFileStore_ValidationAndErrors(t *testing.T) {
 	}
 	if _, err := store.Rewind("missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for rewind, got: %v", err)
+	}
+}
+
+func TestFileStore_RenderTree(t *testing.T) {
+	store, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.AppendNode(StepNode{ID: "s1", SnapshotID: "snap_1", Note: "init"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s2", SnapshotID: "snap_2", Note: "broken"}); err != nil {
+		t.Fatal(err)
+	}
+	forkNode, err := store.Fork("s1", "alt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s3", SnapshotID: "snap_3", Note: "alt fix"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Rewind("s1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s4", SnapshotID: "snap_4", Note: "clean fix"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ascii, err := store.RenderTree(TreeASCII)
+	if err != nil {
+		t.Fatalf("RenderTree(ascii) failed: %v", err)
+	}
+	for _, want := range []string{"s1 [main]", "|-- s2 [main]", forkNode.ID + " [alt]", "`-- s3 [alt]", "`-- s4 [main] *HEAD", "|\n"} {
+		if !strings.Contains(ascii, want) {
+			t.Fatalf("ascii tree missing %q:\n%s", want, ascii)
+		}
+	}
+
+	mermaid, err := store.RenderTree(TreeMermaid)
+	if err != nil {
+		t.Fatalf("RenderTree(mermaid) failed: %v", err)
+	}
+	if !strings.HasPrefix(mermaid, "flowchart TD\n") || !strings.Contains(mermaid, "s1 --> s4") {
+		t.Fatalf("unexpected mermaid output:\n%s", mermaid)
 	}
 }

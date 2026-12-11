@@ -312,6 +312,114 @@ func (s *FileStore) Children(id string) ([]StepNode, error) {
 	return out, nil
 }
 
+// TreeFormat selects the output format for RenderTree.
+type TreeFormat string
+
+const (
+	TreeASCII   TreeFormat = "ascii"
+	TreeMermaid TreeFormat = "mermaid"
+)
+
+// RenderTree renders the causal DAG as a pure 7-bit ASCII tree (with a spacing
+// line between steps) or a Mermaid flowchart.
+func (s *FileStore) RenderTree(format TreeFormat) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if format == "" {
+		format = TreeASCII
+	}
+
+	headID := s.branches[s.activeBranch]
+
+	switch format {
+	case TreeASCII:
+		var b strings.Builder
+		var roots []string
+		for _, id := range s.order {
+			if s.nodes[id].ParentID == "" {
+				roots = append(roots, id)
+			}
+		}
+		for i, rootID := range roots {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			s.renderASCIINode(&b, rootID, "", true, true, headID)
+		}
+		return b.String(), nil
+
+	case TreeMermaid:
+		var b strings.Builder
+		b.WriteString("flowchart TD\n")
+		for _, id := range s.order {
+			n := s.nodes[id]
+			label := formatNodeLabel(n, id == headID)
+			label = strings.ReplaceAll(label, `"`, `'`)
+			fmt.Fprintf(&b, "  %s[\"%s\"]\n", id, label)
+			if n.ParentID != "" {
+				fmt.Fprintf(&b, "  %s --> %s\n", n.ParentID, id)
+			}
+		}
+		if headID != "" {
+			fmt.Fprintf(&b, "  style %s stroke-width:3px\n", headID)
+		}
+		return b.String(), nil
+
+	default:
+		return "", fmt.Errorf("dag: unsupported tree format %q (use ascii or mermaid)", format)
+	}
+}
+
+func (s *FileStore) renderASCIINode(b *strings.Builder, id, prefix string, isRoot, isLast bool, headID string) {
+	n := s.nodes[id]
+	label := formatNodeLabel(n, id == headID)
+
+	if isRoot {
+		b.WriteString(label)
+		b.WriteByte('\n')
+	} else {
+		connector := "|-- "
+		if isLast {
+			connector = "`-- "
+		}
+		b.WriteString(prefix)
+		b.WriteString(connector)
+		b.WriteString(label)
+		b.WriteByte('\n')
+	}
+
+	childPrefix := prefix
+	if !isRoot {
+		if isLast {
+			childPrefix += "    "
+		} else {
+			childPrefix += "|   "
+		}
+	}
+
+	kids := s.children[id]
+	for i, kidID := range kids {
+		// Spacing line between steps for readability.
+		b.WriteString(childPrefix)
+		b.WriteString("|\n")
+		s.renderASCIINode(b, kidID, childPrefix, false, i == len(kids)-1, headID)
+	}
+}
+
+func formatNodeLabel(n StepNode, isHead bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s [%s]", n.ID, n.Branch)
+	if isHead {
+		b.WriteString(" *HEAD")
+	}
+	fmt.Fprintf(&b, " (%s)", n.SnapshotID)
+	if n.Note != "" {
+		fmt.Fprintf(&b, " %q", n.Note)
+	}
+	return b.String()
+}
+
 func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
 	if _, ok := s.nodes[id]; !ok {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
