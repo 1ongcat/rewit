@@ -1,3 +1,5 @@
 bin/
 .rewit/
 .DS_Store
+/.agents
+/plan
