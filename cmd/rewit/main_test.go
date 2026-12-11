@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"rewit/internal/dag"
+	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 )
 
@@ -162,5 +163,48 @@ func TestCLI_TimelineWorkflow(t *testing.T) {
 	}
 	if len(nodes) != 3 {
 		t.Fatalf("expected 3 nodes in log -all, got %d", len(nodes))
+	}
+}
+
+func TestCLI_ReplayWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	var out, errBuf bytes.Buffer
+
+	// Record a live command for step s1.
+	if err := run([]string{"replay", "record", "-C", ws, "-step", "s1", "-json", "--", "echo", "deterministic-output"}, &out, &errBuf); err != nil {
+		t.Fatalf("replay record failed: %v (%s)", err, errBuf.String())
+	}
+	var rec replay.ToolIO
+	if err := json.Unmarshal(out.Bytes(), &rec); err != nil {
+		t.Fatalf("decode record json: %v", err)
+	}
+	if rec.Stubbed || rec.ExitCode != 0 {
+		t.Fatalf("unexpected record result: %+v", rec)
+	}
+
+	// Replay in stub mode.
+	out.Reset()
+	if err := run([]string{"replay", "stub", "-C", ws, "-step", "s1", "-json", "--", "echo", "deterministic-output"}, &out, &errBuf); err != nil {
+		t.Fatalf("replay stub failed: %v (%s)", err, errBuf.String())
+	}
+	var stub replay.ToolIO
+	if err := json.Unmarshal(out.Bytes(), &stub); err != nil {
+		t.Fatalf("decode stub json: %v", err)
+	}
+	if !stub.Stubbed || stub.Output != rec.Output {
+		t.Fatalf("unexpected stub result: %+v", stub)
+	}
+
+	// List recorded tool I/O.
+	out.Reset()
+	if err := run([]string{"replay", "list", "-C", ws, "-step", "s1", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("replay list failed: %v", err)
+	}
+	var list []replay.ToolIO
+	if err := json.Unmarshal(out.Bytes(), &list); err != nil {
+		t.Fatalf("decode list json: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 entry in replay list, got %d", len(list))
 	}
 }

@@ -15,7 +15,7 @@ M1: snapshot  ──▶  M2: dag  ──▶  M3: replay  ──▶  M4: diff  �
 | :--- | :--- | :--- | :--- |
 | **M1** | `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`） | 已完成（含 `Store`、APFS 冷壓縮與 CLI） |
 | **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | 已完成（含 `FileStore` 與 CLI） |
-| **M3** | `internal/replay` | Tool I/O 錄影與存根重播（凍結非目標隨機變數） | 介面預留 |
+| **M3** | `internal/replay` | Tool I/O 錄影與存根重播（凍結非目標隨機變數） | 已完成（含 `FileStore`、`Runner` 與 CLI） |
 | **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案與 Typed Delta 比對 | 介面預留 |
 | **M5** | `internal/truth` | 沿因果邊標記 `stale` / `superseded` 記憶，與未達快照 GC | 介面預留 |
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"rewit/internal/dag"
+	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 )
 
@@ -36,11 +38,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runFork(args[1:], stdout, stderr)
 	case "log":
 		return runLog(args[1:], stdout, stderr)
+	case "replay":
+		return runReplay(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay)", args[0])
 	}
 }
 
@@ -52,6 +56,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  rewind      rewind timeline head and restore workspace from snapshot")
 	fmt.Fprintln(w, "  fork        fork a new branch from a historical step")
 	fmt.Fprintln(w, "  log         inspect causal timeline nodes")
+	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 }
 
@@ -343,4 +348,72 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, n.Note)
 	}
 	return nil
+}
+
+func runReplay(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprintln(stdout, "usage: rewit replay <record|stub|list> [flags] [-- command...]")
+		return nil
+	}
+
+	sub := args[0]
+	fs := flag.NewFlagSet("replay "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	stepID := fs.String("step", "", "step ID")
+	toolName := fs.String("tool", "shell", "tool name")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	store, err := replay.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	rest := fs.Args()
+
+	switch sub {
+	case "record", "stub":
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: rewit replay %s [-C dir] [-step id] [-tool name] -- <command...>", sub)
+		}
+		mode := replay.ModeRecord
+		if sub == "stub" {
+			mode = replay.ModeStub
+		}
+		runner := replay.NewRunner(store, mode, replay.ExecCommand(*ws))
+		rec, execErr := runner.Run(context.Background(), *stepID, *toolName, strings.Join(rest, " "), nil)
+		if rec.ID != "" {
+			if *jsonOut {
+				if err := json.NewEncoder(stdout).Encode(rec); err != nil {
+					return err
+				}
+			} else {
+				fmt.Fprintf(stdout, "%s\tstubbed=%v\texit=%d\t%s", rec.ID, rec.Stubbed, rec.ExitCode, rec.Output)
+				if !strings.HasSuffix(rec.Output, "\n") {
+					fmt.Fprintln(stdout)
+				}
+			}
+		}
+		return execErr
+
+	case "list":
+		var entries []replay.ToolIO
+		if *stepID != "" {
+			entries = store.ListByStep(*stepID)
+		} else {
+			entries = store.ListAll()
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(entries)
+		}
+		for _, e := range entries {
+			fmt.Fprintf(stdout, "%s\tstep=%s\ttool=%s\texit=%d\tinput=%q\n", e.ID, e.StepID, e.ToolName, e.ExitCode, e.Input)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("rewit replay: unknown action %q", sub)
+	}
 }
