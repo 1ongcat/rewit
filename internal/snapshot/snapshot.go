@@ -1,0 +1,406 @@
+// Package snapshot provides zero-copy APFS workspace snapshots via clonefile(2).
+package snapshot
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// DefaultStoreDir is the shadow store directory name inside a workspace.
+	DefaultStoreDir = ".rewit"
+	snapshotsSubdir = "snapshots"
+)
+
+var (
+	// ErrCrossVolume is returned when clonefile(2) fails across APFS volumes (EXDEV).
+	ErrCrossVolume = errors.New("snapshot: source and destination must be on the same APFS volume")
+	// ErrInvalidID is returned when a snapshot ID is empty or contains unsafe path characters.
+	ErrInvalidID = errors.New("snapshot: invalid snapshot id")
+	// ErrNotFound is returned when a requested snapshot does not exist.
+	ErrNotFound = errors.New("snapshot: snapshot not found")
+)
+
+var defaultIgnored = map[string]bool{
+	".git":   true,
+	".rewit": true,
+}
+
+// Options configures workspace snapshot cloning.
+type Options struct {
+	// Ignore lists top-level entry names to skip (in addition to .git and .rewit).
+	Ignore map[string]bool
+}
+
+// Info describes a stored workspace snapshot.
+type Info struct {
+	ID        string    `json:"id"`
+	Path      string    `json:"path"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Store manages APFS zero-copy snapshots inside <workspace>/.rewit/snapshots.
+type Store struct {
+	WorkspaceRoot string
+	SnapshotsDir  string
+}
+
+// NewStore returns a Store rooted at workspaceRoot/.rewit/snapshots.
+func NewStore(workspaceRoot string) (*Store, error) {
+	if workspaceRoot == "" {
+		return nil, errors.New("snapshot: workspaceRoot must be non-empty")
+	}
+	absRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve workspace root: %w", err)
+	}
+	return &Store{
+		WorkspaceRoot: absRoot,
+		SnapshotsDir:  filepath.Join(absRoot, DefaultStoreDir, snapshotsSubdir),
+	}, nil
+}
+
+// Init ensures the shadow snapshot store directory exists.
+func (s *Store) Init() error {
+	if err := os.MkdirAll(s.SnapshotsDir, 0o755); err != nil {
+		return fmt.Errorf("snapshot: init store: %w", err)
+	}
+	return nil
+}
+
+// SnapshotPath validates id and returns its directory path in the store.
+func (s *Store) SnapshotPath(id string) (string, error) {
+	if err := validateID(id); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.SnapshotsDir, id), nil
+}
+
+// Create takes a zero-copy APFS snapshot of WorkspaceRoot.
+// If id is empty, a time-ordered unique ID is generated.
+func (s *Store) Create(id string, opts Options) (Info, error) {
+	if id == "" {
+		var err error
+		id, err = generateID()
+		if err != nil {
+			return Info{}, err
+		}
+	}
+	dst, err := s.SnapshotPath(id)
+	if err != nil {
+		return Info{}, err
+	}
+	if err := s.Init(); err != nil {
+		return Info{}, err
+	}
+	if err := CloneWorkspace(s.WorkspaceRoot, dst, opts); err != nil {
+		return Info{}, err
+	}
+	return s.Get(id)
+}
+
+// Restore rewinds WorkspaceRoot to the snapshot identified by id,
+// preserving .git, .rewit, and opts.Ignore.
+func (s *Store) Restore(id string, opts Options) error {
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(snapPath); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	return RestoreWorkspace(snapPath, s.WorkspaceRoot, opts)
+}
+
+// Fork clones snapshot id into a separate working directory dstDir on the same APFS volume.
+func (s *Store) Fork(id, dstDir string, opts Options) error {
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(snapPath); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	return CloneWorkspace(snapPath, dstDir, opts)
+}
+
+// Get returns metadata for snapshot id.
+func (s *Store) Get(id string) (Info, error) {
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return Info{}, err
+	}
+	st, err := os.Stat(snapPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return Info{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	if err != nil {
+		return Info{}, fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	if !st.IsDir() {
+		return Info{}, fmt.Errorf("snapshot: %s is not a directory", id)
+	}
+	return Info{
+		ID:        id,
+		Path:      snapPath,
+		CreatedAt: st.ModTime(),
+	}, nil
+}
+
+// List returns all snapshots in the store ordered by CreatedAt ascending (then ID).
+func (s *Store) List() ([]Info, error) {
+	entries, err := os.ReadDir(s.SnapshotsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: read snapshots dir: %w", err)
+	}
+
+	var infos []Info
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := s.Get(entry.Name())
+		if err != nil {
+			return nil, err
+		}
+		infos = append(infos, info)
+	}
+
+	sort.Slice(infos, func(i, j int) bool {
+		if !infos[i].CreatedAt.Equal(infos[j].CreatedAt) {
+			return infos[i].CreatedAt.Before(infos[j].CreatedAt)
+		}
+		return infos[i].ID < infos[j].ID
+	})
+	return infos, nil
+}
+
+// Delete removes snapshot id from the store.
+func (s *Store) Delete(id string) error {
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(snapPath); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	if err := os.RemoveAll(snapPath); err != nil {
+		return fmt.Errorf("snapshot: delete %s: %w", id, err)
+	}
+	return nil
+}
+
+// Compress converts an existing cold snapshot to APFS transparent compression
+// (UF_COMPRESSED via ditto --hfsCompression) while keeping it directly restorable
+// via clonefile(2).
+func (s *Store) Compress(id string) error {
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(snapPath); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+
+	tmpDir, err := os.MkdirTemp(s.SnapshotsDir, ".tmp-compress-")
+	if err != nil {
+		return fmt.Errorf("snapshot: create staging dir: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	cmd := exec.Command("/usr/bin/ditto", "--hfsCompression", snapPath, tmpDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("snapshot: ditto --hfsCompression %s: %w (%s)", id, err, strings.TrimSpace(string(out)))
+	}
+
+	backupDir, err := os.MkdirTemp(s.SnapshotsDir, ".tmp-old-")
+	if err != nil {
+		return fmt.Errorf("snapshot: create backup dir: %w", err)
+	}
+	_ = os.RemoveAll(backupDir)
+
+	if err := os.Rename(snapPath, backupDir); err != nil {
+		return fmt.Errorf("snapshot: stage old %s: %w", id, err)
+	}
+	if err := os.Rename(tmpDir, snapPath); err != nil {
+		_ = os.Rename(backupDir, snapPath)
+		return fmt.Errorf("snapshot: promote compressed %s: %w", id, err)
+	}
+	cleanup = false
+	_ = os.RemoveAll(backupDir)
+	return nil
+}
+
+// Archive packs an existing snapshot into an Apple Archive (.aar) compressed
+// with LZFSE via /usr/bin/aa.
+func (s *Store) Archive(id, dstFile string) error {
+	if dstFile == "" {
+		return errors.New("snapshot: dstFile must be non-empty")
+	}
+	snapPath, err := s.SnapshotPath(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(snapPath); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
+		return fmt.Errorf("snapshot: create archive parent dir: %w", err)
+	}
+
+	cmd := exec.Command("/usr/bin/aa", "archive", "-a", "lzfse", "-d", snapPath, "-o", dstFile)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("snapshot: aa archive %s: %w (%s)", id, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// CloneWorkspace creates an APFS zero-copy snapshot of srcDir at dstDir.
+// Top-level .git and .rewit directories are skipped so the shadow store
+// neither mutates git state nor recurses into itself.
+func CloneWorkspace(srcDir, dstDir string, opts Options) error {
+	if srcDir == "" || dstDir == "" {
+		return errors.New("snapshot: srcDir and dstDir must be non-empty")
+	}
+	if err := checkNesting(srcDir, dstDir, opts); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dstDir); err == nil {
+		return fmt.Errorf("snapshot: destination already exists: %s", dstDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("snapshot: lstat destination: %w", err)
+	}
+
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: read source dir: %w", err)
+	}
+
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return fmt.Errorf("snapshot: create destination dir: %w", err)
+	}
+
+	if err := cloneEntries(srcDir, dstDir, entries, opts); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return err
+	}
+	return nil
+}
+
+// RestoreWorkspace replaces non-ignored top-level entries in workspaceDir with
+// APFS zero-copy clones from snapDir, preserving .git, .rewit, and opts.Ignore.
+func RestoreWorkspace(snapDir, workspaceDir string, opts Options) error {
+	if snapDir == "" || workspaceDir == "" {
+		return errors.New("snapshot: snapDir and workspaceDir must be non-empty")
+	}
+
+	snapEntries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: read snapshot dir: %w", err)
+	}
+
+	wsEntries, err := os.ReadDir(workspaceDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: read workspace dir: %w", err)
+	}
+
+	for _, entry := range wsEntries {
+		name := entry.Name()
+		if isIgnored(name, opts) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(workspaceDir, name)); err != nil {
+			return fmt.Errorf("snapshot: remove workspace entry %s: %w", name, err)
+		}
+	}
+
+	return cloneEntries(snapDir, workspaceDir, snapEntries, opts)
+}
+
+func isIgnored(name string, opts Options) bool {
+	return defaultIgnored[name] || opts.Ignore[name]
+}
+
+func cloneEntries(srcDir, dstDir string, entries []os.DirEntry, opts Options) error {
+	for _, entry := range entries {
+		name := entry.Name()
+		if isIgnored(name, opts) {
+			continue
+		}
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+		if err := unix.Clonefile(srcPath, dstPath, unix.CLONE_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.EXDEV) {
+				return fmt.Errorf("%w (%s -> %s): %w", ErrCrossVolume, srcPath, dstPath, err)
+			}
+			return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcPath, dstPath, err)
+		}
+	}
+	return nil
+}
+
+func checkNesting(srcDir, dstDir string, opts Options) error {
+	absSrc, err := filepath.Abs(srcDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: resolve srcDir: %w", err)
+	}
+	absDst, err := filepath.Abs(dstDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: resolve dstDir: %w", err)
+	}
+	if absSrc == absDst {
+		return errors.New("snapshot: srcDir and dstDir cannot be the same directory")
+	}
+	rel, err := filepath.Rel(absSrc, absDst)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return nil
+	}
+	top := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+	if !isIgnored(top, opts) {
+		return fmt.Errorf("snapshot: destination %s is inside non-ignored source entry %s", dstDir, top)
+	}
+	return nil
+}
+
+func validateID(id string) error {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("%w: %q", ErrInvalidID, id)
+	}
+	return nil
+}
+
+func generateID() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("snapshot: generate id: %w", err)
+	}
+	return fmt.Sprintf("snap_%s_%s", time.Now().UTC().Format("20060102T150405"), hex.EncodeToString(b[:])), nil
+}

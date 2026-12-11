@@ -1,0 +1,177 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"rewit/internal/snapshot"
+)
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printRootUsage(stdout)
+		return nil
+	}
+
+	switch args[0] {
+	case "snapshot":
+		return runSnapshot(args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		printRootUsage(stdout)
+		return nil
+	default:
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot)", args[0])
+	}
+}
+
+func printRootUsage(w io.Writer) {
+	fmt.Fprintln(w, "rewit: causal epistemic runtime")
+	fmt.Fprintln(w, "usage: rewit <command> [args]")
+	fmt.Fprintln(w, "commands:")
+	fmt.Fprintln(w, "  snapshot    manage zero-copy APFS workspace snapshots")
+}
+
+func runSnapshot(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printSnapshotUsage(stdout)
+		return nil
+	}
+
+	sub := args[0]
+	fs := flag.NewFlagSet("snapshot "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	store, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	opts := parseOptions(*ignoreFlag)
+	rest := fs.Args()
+
+	switch sub {
+	case "init":
+		if err := store.Init(); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "initialized snapshot store at %s\n", store.SnapshotsDir)
+		return nil
+
+	case "create":
+		var id string
+		if len(rest) > 0 {
+			id = rest[0]
+		}
+		info, err := store.Create(id, opts)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(info)
+		}
+		fmt.Fprintf(stdout, "%s\t%s\n", info.ID, info.Path)
+		return nil
+
+	case "list":
+		infos, err := store.List()
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(infos)
+		}
+		for _, info := range infos {
+			fmt.Fprintf(stdout, "%s\t%s\t%s\n", info.ID, info.CreatedAt.Format("2006-01-02T15:04:05Z07:00"), info.Path)
+		}
+		return nil
+
+	case "restore":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rewit snapshot restore [-C dir] <id>")
+		}
+		if err := store.Restore(rest[0], opts); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "restored workspace from %s\n", rest[0])
+		return nil
+
+	case "fork":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: rewit snapshot fork [-C dir] <id> <dst>")
+		}
+		if err := store.Fork(rest[0], rest[1], opts); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "forked %s -> %s\n", rest[0], rest[1])
+		return nil
+
+	case "delete":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rewit snapshot delete [-C dir] <id>")
+		}
+		if err := store.Delete(rest[0]); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "deleted %s\n", rest[0])
+		return nil
+
+	case "compress":
+		if len(rest) < 1 {
+			return fmt.Errorf("usage: rewit snapshot compress [-C dir] <id>")
+		}
+		if err := store.Compress(rest[0]); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "compressed %s (APFS UF_COMPRESSED)\n", rest[0])
+		return nil
+
+	case "archive":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: rewit snapshot archive [-C dir] <id> <dst.aar>")
+		}
+		if err := store.Archive(rest[0], rest[1]); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "archived %s -> %s\n", rest[0], rest[1])
+		return nil
+
+	default:
+		printSnapshotUsage(stderr)
+		return fmt.Errorf("rewit snapshot: unknown action %q", sub)
+	}
+}
+
+func printSnapshotUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|compress|archive> [flags] [args]")
+}
+
+func parseOptions(raw string) snapshot.Options {
+	if strings.TrimSpace(raw) == "" {
+		return snapshot.Options{}
+	}
+	ignore := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name != "" {
+			ignore[name] = true
+		}
+	}
+	return snapshot.Options{Ignore: ignore}
+}
