@@ -64,7 +64,7 @@ M1: snapshot  ──▶  M2: dag  ──▶  M3: replay  ──▶  M4: diff  �
 | **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | `FileStore`、`oplog.jsonl`、CLI（`step`/`rewind`/`fork`/`log`）已完成並通過測試 |
 | **M3** | `internal/replay` | Tool I/O 錄影與存根重播（`ModeRecord` / `ModeStub`） | `FileStore`、`Runner`（含 `SetLiveStep`）與 CLI 已完成並通過測試 |
 | **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案與 Typed Delta 比對 | `CompareSnapshots`、`CompareToolIO`、`CompareNodes` 與 `rewit diff` CLI 已完成並通過測試 |
-| **M5** | `internal/truth` | 沿因果邊標記 `active` / `stale` / `superseded` 與未達快照 GC | 型別骨架已開 |
+| **M5** | `internal/truth` | 沿因果邊標記 `active` / `stale` / `superseded` 與未達快照 GC | `FileStore`、`Reconcile`、`GC`（含 `.aar` 歸檔）與 CLI 已完成並通過測試 |
 
 ---
 

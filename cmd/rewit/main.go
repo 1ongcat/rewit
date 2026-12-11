@@ -13,6 +13,7 @@ import (
 	"rewit/internal/diff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/truth"
 )
 
 func main() {
@@ -43,11 +44,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runReplay(args[1:], stdout, stderr)
 	case "diff":
 		return runDiff(args[1:], stdout, stderr)
+	case "truth":
+		return runTruth(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth)", args[0])
 	}
 }
 
@@ -61,6 +64,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  log         inspect causal timeline nodes")
 	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
+	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 }
 
@@ -488,4 +492,127 @@ func resolveNodeRef(store *dag.FileStore, ref string) (dag.StepNode, error) {
 		return store.Get(headID)
 	}
 	return store.Get(ref)
+}
+
+func runTruth(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprintln(stdout, "usage: rewit truth <add|list|reconcile|gc> [flags]")
+		return nil
+	}
+
+	sub := args[0]
+	fs := flag.NewFlagSet("truth "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	stepID := fs.String("step", "", "step ID")
+	snapID := fs.String("snapshot", "", "snapshot ID")
+	summary := fs.String("summary", "", "claim summary")
+	supersedes := fs.String("supersedes", "", "older claim ID superseded by this claim")
+	statusFilter := fs.String("status", "", "filter claims by status (active|stale|superseded)")
+	headID := fs.String("head", "", "head step ID for reconcile")
+	activeOnly := fs.Bool("active-only", false, "GC snapshots unreachable from active branch")
+	dryRun := fs.Bool("dry-run", false, "report GC candidates without deleting")
+	archiveDir := fs.String("archive-dir", "", "optional directory to archive .aar snapshots before GC deletion")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "add":
+		dagStore, err := dag.NewFileStore(*ws)
+		if err != nil {
+			return err
+		}
+		targetStep := *stepID
+		targetSnap := *snapID
+		var targetBranch string
+		if targetStep == "" {
+			if head, ok := dagStore.Head(); ok {
+				targetStep = head.ID
+				if targetSnap == "" {
+					targetSnap = head.SnapshotID
+				}
+				targetBranch = head.Branch
+			}
+		} else if n, err := dagStore.Get(targetStep); err == nil {
+			if targetSnap == "" {
+				targetSnap = n.SnapshotID
+			}
+			targetBranch = n.Branch
+		}
+		claim, err := truthStore.Add(truth.Claim{
+			StepID:       targetStep,
+			SnapshotID:   targetSnap,
+			Branch:       targetBranch,
+			Summary:      *summary,
+			SupersedesID: *supersedes,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(claim)
+		}
+		fmt.Fprintf(stdout, "%s\tstatus=%s\tstep=%s\t%s\n", claim.ID, claim.Status, claim.StepID, claim.Summary)
+		return nil
+
+	case "list":
+		claims := truthStore.List(truth.ClaimStatus(*statusFilter))
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(claims)
+		}
+		for _, c := range claims {
+			fmt.Fprintf(stdout, "%s\t[%s]\tstep=%s\t%s\n", c.ID, c.Status, c.StepID, c.Summary)
+		}
+		return nil
+
+	case "reconcile":
+		dagStore, err := dag.NewFileStore(*ws)
+		if err != nil {
+			return err
+		}
+		rep, err := truthStore.Reconcile(dagStore, *headID)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(rep)
+		}
+		fmt.Fprintf(stdout, "reconciled head=%s active=%d stale=%d superseded=%d\n",
+			rep.HeadID, rep.Active, rep.Stale, rep.Superseded)
+		return nil
+
+	case "gc":
+		dagStore, err := dag.NewFileStore(*ws)
+		if err != nil {
+			return err
+		}
+		snapStore, err := snapshot.NewStore(*ws)
+		if err != nil {
+			return err
+		}
+		rep, err := truthStore.GC(dagStore, snapStore, truth.GCOptions{
+			KeepActiveOnly: *activeOnly,
+			DryRun:         *dryRun,
+			ArchiveDir:     *archiveDir,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(rep)
+		}
+		fmt.Fprintf(stdout, "gc reachable=%d collected=%d archived=%d dry_run=%v\n",
+			len(rep.Reachable), len(rep.Collected), len(rep.Archived), rep.DryRun)
+		return nil
+
+	default:
+		return fmt.Errorf("rewit truth: unknown action %q", sub)
+	}
 }

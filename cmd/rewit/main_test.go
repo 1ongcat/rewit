@@ -11,6 +11,7 @@ import (
 	"rewit/internal/diff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/truth"
 )
 
 func TestCLI_SnapshotWorkflow(t *testing.T) {
@@ -248,5 +249,67 @@ func TestCLI_DiffWorkflow(t *testing.T) {
 	}
 	if td.Summary.Modified != 1 || len(td.Files) != 1 || td.Files[0].Path != "code.go" {
 		t.Fatalf("unexpected diff result: %+v", td)
+	}
+}
+
+func TestCLI_TruthWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	var s1 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s1); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	var s2 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s2); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "add", "-C", ws, "-step", s2.ID, "-summary", "v2 claim", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth add failed: %v (%s)", err, errBuf.String())
+	}
+
+	// Rewind to s1, reconcile claims (s2 claim becomes stale), then GC unreachable s2 snapshot.
+	if err := run([]string{"rewind", "-C", ws, s1.ID}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "reconcile", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth reconcile failed: %v", err)
+	}
+	var recRep truth.ReconcileReport
+	if err := json.Unmarshal(out.Bytes(), &recRep); err != nil {
+		t.Fatal(err)
+	}
+	if recRep.Stale != 1 {
+		t.Fatalf("expected 1 stale claim, got %+v", recRep)
+	}
+
+	out.Reset()
+	if err := run([]string{"truth", "gc", "-C", ws, "-active-only", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("truth gc failed: %v", err)
+	}
+	var gcRep truth.GCReport
+	if err := json.Unmarshal(out.Bytes(), &gcRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(gcRep.Reachable) != 1 || len(gcRep.Collected) != 1 {
+		t.Fatalf("unexpected gc report: %+v", gcRep)
 	}
 }
