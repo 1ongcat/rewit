@@ -1,0 +1,308 @@
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"rewit/internal/snapshot"
+)
+
+// WatchOptions configures the Edge-triggered (kqueue) + Level-triggered +
+// Precise Deadline reconciliation loop.
+type WatchOptions struct {
+	Converge   Options
+	Debounce   time.Duration // defaults to DefaultDebounce (500ms)
+	OnConverge func(rep Report, err error)
+}
+
+// Watch runs an Edge-triggered kqueue VNODE watcher paired with Level-triggered
+// Converge passes and a single precise deadline timer (zero polling).
+// It blocks until ctx is canceled.
+func Watch(ctx context.Context, opts WatchOptions) error {
+	ws := strings.TrimSpace(opts.Converge.Workspace)
+	if ws == "" {
+		ws = "."
+	}
+	absWS, err := filepath.Abs(ws)
+	if err != nil {
+		return fmt.Errorf("reconcile: resolve workspace: %w", err)
+	}
+	opts.Converge.Workspace = absWS
+
+	debounce := opts.Debounce
+	if debounce <= 0 {
+		debounce = DefaultDebounce
+	}
+
+	kw, err := newKqueueWatcher(watchTargets(absWS))
+	if err != nil {
+		return err
+	}
+
+	edgeCh := make(chan struct{}, 1)
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		kw.Run(ctx, edgeCh)
+	}()
+	defer func() {
+		kw.Wake()
+		runWG.Wait()
+		kw.Close()
+	}()
+
+	var (
+		debounceTimer *time.Timer
+		debounceC     <-chan time.Time
+		deadlineTimer *time.Timer
+		deadlineC     <-chan time.Time
+	)
+	stopTimer := func(t *time.Timer) {
+		if t != nil {
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+		}
+	}
+	defer func() {
+		stopTimer(debounceTimer)
+		stopTimer(deadlineTimer)
+	}()
+
+	armDeadline := func(next *time.Time) {
+		stopTimer(deadlineTimer)
+		deadlineTimer = nil
+		deadlineC = nil
+		if next == nil {
+			return
+		}
+		wait := time.Until(*next)
+		if wait < 10*time.Millisecond {
+			wait = 10 * time.Millisecond
+		}
+		deadlineTimer = time.NewTimer(wait)
+		deadlineC = deadlineTimer.C
+	}
+
+	runPass := func() {
+		passOpts := opts.Converge
+		passOpts.Now = time.Time{} // always use live UTC time
+		rep, err := Converge(ctx, passOpts)
+		if opts.OnConverge != nil {
+			opts.OnConverge(rep, err)
+		}
+		if err == nil {
+			armDeadline(rep.NextDeadline)
+		}
+		// Refresh watched FDs in case .rewit/oplog.jsonl or claims.jsonl was created/replaced.
+		kw.Refresh(watchTargets(absWS))
+	}
+
+	// Initial Level convergence on startup.
+	runPass()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-edgeCh:
+			// Edge event received: coalesce rapid bursts with debounce timer.
+			stopTimer(debounceTimer)
+			debounceTimer = time.NewTimer(debounce)
+			debounceC = debounceTimer.C
+		case <-debounceC:
+			debounceTimer = nil
+			debounceC = nil
+			runPass()
+		case <-deadlineC:
+			deadlineTimer = nil
+			deadlineC = nil
+			runPass()
+		}
+	}
+}
+
+func watchTargets(absWS string) []string {
+	storeDir := filepath.Join(absWS, snapshot.DefaultStoreDir)
+	return []string{
+		absWS,
+		storeDir,
+		filepath.Join(storeDir, "oplog.jsonl"),
+		filepath.Join(storeDir, "claims.jsonl"),
+		filepath.Join(storeDir, "tmp"),
+		filepath.Join(absWS, ".git", "HEAD"),
+	}
+}
+
+type kqueueWatcher struct {
+	mu      sync.Mutex
+	kq      int
+	wakeR   *os.File
+	wakeW   *os.File
+	watched map[string]int // path -> fd
+	closed  bool
+}
+
+func newKqueueWatcher(paths []string) (*kqueueWatcher, error) {
+	kq, err := unix.Kqueue()
+	if err != nil {
+		return nil, fmt.Errorf("reconcile: kqueue: %w", err)
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		_ = unix.Close(kq)
+		return nil, fmt.Errorf("reconcile: wake pipe: %w", err)
+	}
+
+	kw := &kqueueWatcher{
+		kq:      kq,
+		wakeR:   wakeR,
+		wakeW:   wakeW,
+		watched: make(map[string]int),
+	}
+
+	// Register wake pipe for instant cancellation without polling.
+	wakeEv := []unix.Kevent_t{{
+		Ident:  uint64(wakeR.Fd()),
+		Filter: unix.EVFILT_READ,
+		Flags:  unix.EV_ADD | unix.EV_CLEAR,
+	}}
+	if _, err := unix.Kevent(kq, wakeEv, nil, nil); err != nil {
+		kw.Close()
+		return nil, fmt.Errorf("reconcile: register wake pipe: %w", err)
+	}
+
+	kw.Refresh(paths)
+	return kw, nil
+}
+
+// Refresh registers any newly existing paths and drops stale/unlinked FDs.
+func (kw *kqueueWatcher) Refresh(paths []string) {
+	kw.mu.Lock()
+	defer kw.mu.Unlock()
+	if kw.closed {
+		return
+	}
+
+	const vnodeFlags = unix.NOTE_WRITE | unix.NOTE_EXTEND | unix.NOTE_ATTRIB | unix.NOTE_RENAME | unix.NOTE_DELETE
+
+	for _, p := range paths {
+		if existingFD, ok := kw.watched[p]; ok {
+			// Verify the watched FD still points to the same inode on disk.
+			var fdStat, pathStat unix.Stat_t
+			if unix.Fstat(existingFD, &fdStat) == nil && unix.Stat(p, &pathStat) == nil &&
+				fdStat.Ino == pathStat.Ino && fdStat.Dev == pathStat.Dev {
+				continue
+			}
+			_ = unix.Close(existingFD)
+			delete(kw.watched, p)
+		}
+
+		fd, err := unix.Open(p, unix.O_EVTONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		ev := []unix.Kevent_t{{
+			Ident:  uint64(fd),
+			Filter: unix.EVFILT_VNODE,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+			Fflags: vnodeFlags,
+		}}
+		if _, err := unix.Kevent(kw.kq, ev, nil, nil); err != nil {
+			_ = unix.Close(fd)
+			continue
+		}
+		kw.watched[p] = fd
+	}
+}
+
+// Wake interrupts a blocking Kevent call via the wake pipe.
+func (kw *kqueueWatcher) Wake() {
+	kw.mu.Lock()
+	if !kw.closed && kw.wakeW != nil {
+		_, _ = kw.wakeW.Write([]byte{1})
+	}
+	kw.mu.Unlock()
+}
+
+func (kw *kqueueWatcher) Run(ctx context.Context, edgeCh chan<- struct{}) {
+	kw.mu.Lock()
+	if kw.closed || kw.wakeR == nil || kw.kq <= 0 {
+		kw.mu.Unlock()
+		return
+	}
+	kq := kw.kq
+	wakeFD := uint64(kw.wakeR.Fd())
+	kw.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		kw.Wake()
+	}()
+
+	events := make([]unix.Kevent_t, 16)
+
+	for {
+		n, err := unix.Kevent(kq, nil, events, nil)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return
+		}
+		var gotVnode bool
+		for i := 0; i < n; i++ {
+			ev := events[i]
+			if ev.Filter == unix.EVFILT_READ && ev.Ident == wakeFD {
+				return
+			}
+			if ev.Filter == unix.EVFILT_VNODE {
+				gotVnode = true
+			}
+		}
+		if gotVnode {
+			select {
+			case edgeCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (kw *kqueueWatcher) Close() {
+	kw.mu.Lock()
+	defer kw.mu.Unlock()
+	if kw.closed {
+		return
+	}
+	kw.closed = true
+	if kw.wakeW != nil {
+		_, _ = kw.wakeW.Write([]byte{1})
+		_ = kw.wakeW.Close()
+		kw.wakeW = nil
+	}
+	for p, fd := range kw.watched {
+		_ = unix.Close(fd)
+		delete(kw.watched, p)
+	}
+	if kw.wakeR != nil {
+		_ = kw.wakeR.Close()
+		kw.wakeR = nil
+	}
+	if kw.kq > 0 {
+		_ = unix.Close(kw.kq)
+		kw.kq = 0
+	}
+}

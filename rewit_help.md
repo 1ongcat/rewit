@@ -146,6 +146,17 @@ rewit trace -C /path/to/ws -step <step_id> -json
 rewit trace -C /path/to/ws -log ~/.local/state/agy-pcp/telemetry/telemetry.jsonl -all
 ```
 
+### 背景狀態收斂（Edge 喚醒 ＋ Level 收斂 ＋ Precise Deadline）
+
+```sh
+# 單次冪等收斂（truth/evidence 校對、lessons.md 同步、孤兒 tmp 清理、冷快照 APFS 透明壓縮）
+rewit converge -C /path/to/ws
+rewit converge -C /path/to/ws -cold-after 30m -orphan-ttl 10m -dry-run
+
+# 啟動零輪詢背景收斂器（kqueue VNODE Edge 喚醒 + debounce + 單一精準 deadline 計時器）
+rewit watch -C /path/to/ws -debounce 500ms -cold-after 30m -keep 32
+```
+
 ### MCP Server（Agent 直接整合）
 
 ```sh

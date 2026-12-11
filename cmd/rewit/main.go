@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/handoff"
 	"rewit/internal/matrix"
 	"rewit/internal/mcp"
+	"rewit/internal/reconcile"
 	"rewit/internal/replay"
 	"rewit/internal/setup"
 	"rewit/internal/snapshot"
@@ -75,6 +79,10 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runInit(args[1:], stdout, stderr)
 	case "doctor":
 		return runDoctor(args[1:], stdout, stderr)
+	case "converge":
+		return runConverge(args[1:], stdout, stderr)
+	case "watch":
+		return runWatch(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -90,7 +98,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, summarize, apply, status, trace, init, doctor, checkpoint, try, hook, mcp, version)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, summarize, apply, status, trace, init, doctor, converge, watch, checkpoint, try, hook, mcp, version)", args[0])
 	}
 }
 
@@ -112,6 +120,8 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  trace       correlate causal steps with agy-pcp token/cache telemetry")
 	fmt.Fprintln(w, "  init        initialize .rewit store, git hooks, and .agents/hooks.json")
 	fmt.Fprintln(w, "  doctor      check APFS clonefile, hooks, companion tools, and telemetry")
+	fmt.Fprintln(w, "  converge    run one-shot Level-triggered state convergence and cold tiering")
+	fmt.Fprintln(w, "  watch       run Edge (kqueue) + Level + Precise Deadline reconciler loop")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
 	fmt.Fprintln(w, "  mcp         run pure-Go stdio MCP JSON-RPC 2.0 server")
@@ -778,6 +788,75 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprint(stdout, setup.FormatDoctorText(rep))
 	return nil
+}
+
+func runConverge(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("converge", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	keep := fs.Int("keep", 0, "rolling window: keep at most N newest snapshots (0 disables)")
+	coldAfter := fs.Duration("cold-after", reconcile.DefaultColdAfter, "APFS-compress non-HEAD snapshots older than this duration (0 disables)")
+	orphanTTL := fs.Duration("orphan-ttl", reconcile.DefaultOrphanTTL, "clean leftover .rewit/tmp worktrees older than this duration (0 disables)")
+	dryRun := fs.Bool("dry-run", false, "preview convergence actions without modifying state")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rep, err := reconcile.Converge(context.Background(), reconcile.Options{
+		Workspace:     *ws,
+		KeepSnapshots: *keep,
+		ColdAfter:     *coldAfter,
+		OrphanTTL:     *orphanTTL,
+		DryRun:        *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(rep)
+	}
+	fmt.Fprintln(stdout, reconcile.FormatReport(rep))
+	return nil
+}
+
+func runWatch(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	debounce := fs.Duration("debounce", reconcile.DefaultDebounce, "debounce duration for coalescing kqueue Edge events")
+	keep := fs.Int("keep", 32, "rolling window: keep at most N newest snapshots (0 disables)")
+	coldAfter := fs.Duration("cold-after", reconcile.DefaultColdAfter, "APFS-compress non-HEAD snapshots older than this duration (0 disables)")
+	orphanTTL := fs.Duration("orphan-ttl", reconcile.DefaultOrphanTTL, "clean leftover .rewit/tmp worktrees older than this duration (0 disables)")
+	jsonOut := fs.Bool("json", false, "output JSON lines per convergence pass")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	enc := json.NewEncoder(stdout)
+	return reconcile.Watch(ctx, reconcile.WatchOptions{
+		Converge: reconcile.Options{
+			Workspace:     *ws,
+			KeepSnapshots: *keep,
+			ColdAfter:     *coldAfter,
+			OrphanTTL:     *orphanTTL,
+		},
+		Debounce: *debounce,
+		OnConverge: func(rep reconcile.Report, err error) {
+			if err != nil {
+				fmt.Fprintf(stderr, "rewit watch: converge error: %v\n", err)
+				return
+			}
+			if *jsonOut {
+				_ = enc.Encode(rep)
+				return
+			}
+			fmt.Fprintf(stdout, "[%s] %s\n", rep.Timestamp.Format(time.RFC3339), reconcile.FormatReport(rep))
+		},
+	})
 }
 
 func runReplay(args []string, stdout, stderr io.Writer) error {
