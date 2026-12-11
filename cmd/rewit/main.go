@@ -13,6 +13,8 @@ import (
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/handoff"
+	"rewit/internal/matrix"
+	"rewit/internal/mcp"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
@@ -61,8 +63,12 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runHandoff(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
+	case "try":
+		return runTry(args[1:], stdout, stderr)
 	case "hook":
 		return runHook(args[1:], stdin, stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], stdin, stdout, stderr)
 	case "version", "-V", "--version":
 		fmt.Fprintf(stdout, "rewit %s\n", gitInfo)
 		return nil
@@ -70,7 +76,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, hook, version)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, checkpoint, try, hook, mcp, version)", args[0])
 	}
 }
 
@@ -87,9 +93,11 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
 	fmt.Fprintln(w, "  handoff     generate a typed state handoff pack for subagent delegation")
 	fmt.Fprintln(w, "  checkpoint  create a fresh baseline snapshot and prune older snapshots")
+	fmt.Fprintln(w, "  try         run parallel counterfactual experiments on forked APFS worktrees")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
+	fmt.Fprintln(w, "  mcp         run pure-Go stdio MCP JSON-RPC 2.0 server")
 	fmt.Fprintln(w, "  version     print build version (<branch>@<sha>[-dirty])")
 }
 
@@ -1126,6 +1134,116 @@ func runCheckpoint(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned))
 	return nil
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ", ") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func runTry(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("try", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	fromRef := fs.String("from", "", "base step ID or branch (defaults to active HEAD)")
+	promote := fs.String("promote", "", "promote winning variant: auto or <label>")
+	cleanup := fs.Bool("cleanup", true, "remove temporary forked worktrees after snapshotting")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	var casesFlag stringSliceFlag
+	fs.Var(&casesFlag, "case", "named variant in label=command format (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var variants []matrix.Variant
+	for _, raw := range casesFlag {
+		parts := strings.SplitN(raw, "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("rewit try: invalid -case %q (expected label=command)", raw)
+		}
+		variants = append(variants, matrix.Variant{
+			Label:   strings.TrimSpace(parts[0]),
+			Command: strings.TrimSpace(parts[1]),
+		})
+	}
+	for _, cmdStr := range fs.Args() {
+		variants = append(variants, matrix.Variant{
+			Label:   fmt.Sprintf("try-%d", len(variants)+1),
+			Command: cmdStr,
+		})
+	}
+	if len(variants) == 0 {
+		return fmt.Errorf("usage: rewit try [-C dir] [-from ref] [-promote auto|label] [-case label=cmd] [-json] -- <cmd1> <cmd2>")
+	}
+
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	replayStore, err := replay.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	var baseNode dag.StepNode
+	if *fromRef != "" {
+		baseNode, err = resolveNodeRef(dagStore, *fromRef)
+		if err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		baseNode, ok = dagStore.Head()
+		if !ok {
+			return fmt.Errorf("rewit try: no active head in %s (run `rewit step` first)", *ws)
+		}
+	}
+
+	rep, err := matrix.Run(context.Background(), matrix.Options{
+		BaseNode:    baseNode,
+		Variants:    variants,
+		SnapStore:   snapStore,
+		DAGStore:    dagStore,
+		ReplayStore: replayStore,
+		TruthStore:  truthStore,
+		Ignore:      parseOptions(*ignoreFlag).Ignore,
+		Promote:     *promote,
+		Cleanup:     *cleanup,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(rep)
+	}
+	fmt.Fprint(stdout, matrix.RenderMarkdown(rep))
+	return nil
+}
+
+func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "default workspace directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	srv := &mcp.Server{
+		WorkspaceRoot: *ws,
+		Version:       gitInfo,
+	}
+	return srv.Serve(context.Background(), stdin, stdout)
 }
 
 func headSnapshotID(dagStore *dag.FileStore, branch string) string {

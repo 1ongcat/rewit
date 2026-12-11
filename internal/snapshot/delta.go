@@ -179,9 +179,14 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 		return fmt.Errorf("snapshot: create delta dir: %w", err)
 	}
 
+	srcRoot := s.WorkspaceRoot
+	if opts.SourceDir != "" {
+		srcRoot = opts.SourceDir
+	}
+
 	gitRef := opts.GitRef
 	if gitRef == "" {
-		gitRef = DetectGitRef(s.WorkspaceRoot)
+		gitRef = DetectGitRef(srcRoot)
 	}
 
 	manifest := Manifest{
@@ -192,11 +197,11 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	}
 	seen := make(map[string]bool)
 
-	walkErr := filepath.WalkDir(s.WorkspaceRoot, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		relNative, err := filepath.Rel(s.WorkspaceRoot, path)
+		relNative, err := filepath.Rel(srcRoot, path)
 		if err != nil {
 			return err
 		}

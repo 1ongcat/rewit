@@ -48,6 +48,9 @@ type Options struct {
 	// SkipIfUnchanged reuses ParentID without creating a new snapshot when no
 	// files were added, modified, or deleted relative to ParentID.
 	SkipIfUnchanged bool
+	// SourceDir optionally overrides WorkspaceRoot when capturing a snapshot
+	// (e.g., from an isolated forked worktree on the same APFS volume).
+	SourceDir string
 }
 
 // Info describes a stored workspace snapshot.

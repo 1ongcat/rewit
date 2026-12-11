@@ -586,3 +586,37 @@ func TestCLI_CheckpointWorkflow(t *testing.T) {
 		t.Fatalf("expected only baseline snapshot %s remaining, got %+v", res.Snapshot.ID, list)
 	}
 }
+
+func TestCLI_TryWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "out.txt")
+	if err := os.WriteFile(f, []byte("base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "base"}, &out, &errBuf); err != nil {
+		t.Fatalf("base step failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{
+		"try", "-C", ws,
+		"-case", "bad=echo no > out.txt && exit 2",
+		"-case", "good=echo yes > out.txt",
+		"-promote", "auto",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("rewit try failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "| good |") || !strings.Contains(out.String(), "try-good") {
+		t.Fatalf("unexpected try output:\n%s", out.String())
+	}
+
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(got)) != "yes" {
+		t.Fatalf("expected out.txt=yes after promote, got %q", got)
+	}
+}
