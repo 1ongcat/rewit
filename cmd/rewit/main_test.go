@@ -768,3 +768,51 @@ func TestCLI_ApplyWorkflow(t *testing.T) {
 		t.Fatalf("expected main.txt preserved, got %q (%v)", got, err)
 	}
 }
+
+func TestCLI_LastGreenRewind(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "code.txt")
+	if err := os.WriteFile(f, []byte("good-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "green step"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+	s1ID := strings.Split(strings.TrimSpace(out.String()), "\t")[0]
+
+	// Record a passing verification command against s1 -> auto-marks green.
+	out.Reset()
+	if err := run([]string{
+		"replay", "record", "-C", ws, "-step", s1ID, "-tool", "shell",
+		"-passive", "-input", "go test ./...", "-output", "ok", "-exit", "0",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("replay record failed: %v", err)
+	}
+
+	// Make a broken edit and record s2 (unverified).
+	if err := os.WriteFile(f, []byte("broken-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "broken edit"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	// Rewind using -last-green -> restores good-v1.
+	out.Reset()
+	if err := run([]string{"rewind", "-C", ws, "-last-green"}, &out, &errBuf); err != nil {
+		t.Fatalf("rewind -last-green failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), s1ID) {
+		t.Fatalf("expected rewind to %s, got:\n%s", s1ID, out.String())
+	}
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "good-v1" {
+		t.Fatalf("expected code.txt=good-v1 after -last-green, got %q", got)
+	}
+}

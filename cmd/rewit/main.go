@@ -282,6 +282,21 @@ func printSnapshotUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|prune|compress|archive> [flags] [args]")
 }
 
+func isVerificationCommand(toolName, input string) bool {
+	hay := strings.ToLower(toolName + " " + input)
+	for _, pat := range []string{
+		"go test", "go vet", "staticcheck",
+		"just check", "just test",
+		"cargo test", "cargo nextest",
+		"pytest", "npm test", "bun test", "make test",
+	} {
+		if strings.Contains(hay, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitCSV(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -316,6 +331,7 @@ func runStep(args []string, stdout, stderr io.Writer) error {
 	sessionID := fs.String("session", "", "session ID")
 	traceID := fs.String("trace", "", "trace ID")
 	note := fs.String("note", "", "step note")
+	green := fs.Bool("green", false, "mark step as verified/green safe-point")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -345,6 +361,7 @@ func runStep(args []string, stdout, stderr io.Writer) error {
 		SessionID:      *sessionID,
 		TraceID:        *traceID,
 		Note:           *note,
+		Verified:       *green,
 	})
 	if err != nil {
 		return err
@@ -360,13 +377,14 @@ func runRewind(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("rewind", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
+	lastGreen := fs.Bool("last-green", false, "rewind to the most recent verified/green step on the active timeline")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: rewit rewind [-C dir] <step-id>")
+	if !*lastGreen && fs.NArg() < 1 {
+		return fmt.Errorf("usage: rewit rewind [-C dir] [-last-green] <step-id>")
 	}
 
 	dagStore, err := dag.NewFileStore(*ws)
@@ -378,7 +396,17 @@ func runRewind(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	target, err := dagStore.Rewind(fs.Arg(0))
+	targetID := ""
+	if *lastGreen {
+		targetID = dagStore.LastVerifiedID()
+		if targetID == "" {
+			return fmt.Errorf("rewit rewind: no verified/green step found on active timeline")
+		}
+	} else {
+		targetID = fs.Arg(0)
+	}
+
+	target, err := dagStore.Rewind(targetID)
 	if err != nil {
 		return err
 	}
@@ -486,6 +514,7 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 	outputFlag := fs.String("output", "", "recorded tool output (passive record mode)")
 	exitFlag := fs.Int("exit", 0, "recorded exit code (passive record mode)")
 	passive := fs.Bool("passive", false, "record provided -input/-output without executing a command")
+	verifyFlag := fs.Bool("verify", false, "mark -step as verified/green when exit code is 0")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -510,6 +539,11 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 			if recErr != nil {
 				return recErr
 			}
+			if *stepID != "" && rec.ExitCode == 0 && (*verifyFlag || isVerificationCommand(*toolName, rec.Input)) {
+				if dagStore, err := dag.NewFileStore(*ws); err == nil {
+					_, _ = dagStore.MarkVerified(*stepID, rec.ToolName)
+				}
+			}
 			return printReplayRecord(stdout, rec, *jsonOut)
 		}
 		if len(rest) == 0 {
@@ -521,6 +555,11 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 		}
 		runner := replay.NewRunner(store, mode, replay.ExecCommand(*ws))
 		rec, execErr := runner.Run(context.Background(), *stepID, *toolName, strings.Join(rest, " "), nil)
+		if execErr == nil && *stepID != "" && rec.ExitCode == 0 && (*verifyFlag || isVerificationCommand(*toolName, rec.Input)) {
+			if dagStore, err := dag.NewFileStore(*ws); err == nil {
+				_, _ = dagStore.MarkVerified(*stepID, rec.ToolName)
+			}
+		}
 		if rec.ID != "" {
 			if err := printReplayRecord(stdout, rec, *jsonOut); err != nil {
 				return err
@@ -987,6 +1026,11 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	verified := toolName != "" && exitCode == 0 && isVerificationCommand(toolName, toolInput)
+	verifiedBy := ""
+	if verified {
+		verifiedBy = toolName
+	}
 	node, err := dagStore.AppendNode(dag.StepNode{
 		Branch:         *branch,
 		SnapshotID:     snapInfo.ID,
@@ -995,6 +1039,8 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		SessionID:      sessionID,
 		TraceID:        toolID,
 		Note:           note,
+		Verified:       verified,
+		VerifiedBy:     verifiedBy,
 	})
 	if err != nil {
 		return err

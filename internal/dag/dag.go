@@ -40,6 +40,7 @@ const (
 	OpStep   OpKind = "step"
 	OpRewind OpKind = "rewind"
 	OpFork   OpKind = "fork"
+	OpVerify OpKind = "verify"
 )
 
 // StepNode represents a single causal node in the rewit timeline DAG.
@@ -53,6 +54,8 @@ type StepNode struct {
 	SessionID      string    `json:"session_id,omitempty"`
 	TraceID        string    `json:"trace_id,omitempty"`
 	Note           string    `json:"note,omitempty"`
+	Verified       bool      `json:"verified,omitempty"`
+	VerifiedBy     string    `json:"verified_by,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 
@@ -338,6 +341,56 @@ func (s *FileStore) LatestCheckpointID() string {
 	return ""
 }
 
+// MarkVerified marks an existing step node as verified/green (e.g. tests passed)
+// and appends an OpVerify entry to oplog.jsonl.
+func (s *FileStore) MarkVerified(stepID, verifiedBy string) (StepNode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n, ok := s.nodes[stepID]
+	if !ok {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrNotFound, stepID)
+	}
+	n.Verified = true
+	if verifiedBy != "" {
+		n.VerifiedBy = verifiedBy
+	}
+	entry := OplogEntry{
+		Op:        OpVerify,
+		Node:      &n,
+		TargetID:  stepID,
+		Branch:    n.Branch,
+		Timestamp: time.Now().UTC(),
+	}
+	if err := s.writeEntry(entry); err != nil {
+		return StepNode{}, err
+	}
+	s.applyEntry(entry)
+	return s.nodes[stepID], nil
+}
+
+// LastVerifiedID returns the most recent verified/green step ID along the
+// active branch's ancestor chain, or "" if none exists.
+func (s *FileStore) LastVerifiedID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	headID := s.branches[s.activeBranch]
+	if headID == "" {
+		return ""
+	}
+	anc, err := s.ancestorsLocked(headID)
+	if err != nil {
+		return ""
+	}
+	for i := len(anc) - 1; i >= 0; i-- {
+		if anc[i].Verified {
+			return anc[i].ID
+		}
+	}
+	return ""
+}
+
 // RenderTree renders the causal DAG as a pure 7-bit ASCII tree (with a spacing
 // line between steps) or a Mermaid flowchart.
 func (s *FileStore) RenderTree(format TreeFormat) (string, error) {
@@ -470,6 +523,9 @@ func formatNodeLabel(n StepNode, isHead bool) string {
 	if isHead {
 		b.WriteString(" *HEAD")
 	}
+	if n.Verified {
+		b.WriteString(" [green]")
+	}
 	if n.GitRef != "" {
 		fmt.Fprintf(&b, " <%s>", n.GitRef)
 	}
@@ -570,6 +626,16 @@ func (s *FileStore) applyEntry(entry OplogEntry) {
 		if entry.TargetID != "" && entry.Branch != "" {
 			s.branches[entry.Branch] = entry.TargetID
 			s.activeBranch = entry.Branch
+		}
+	case OpVerify:
+		if entry.TargetID != "" {
+			if n, ok := s.nodes[entry.TargetID]; ok {
+				n.Verified = true
+				if entry.Node != nil && entry.Node.VerifiedBy != "" {
+					n.VerifiedBy = entry.Node.VerifiedBy
+				}
+				s.nodes[entry.TargetID] = n
+			}
 		}
 	}
 }

@@ -241,3 +241,41 @@ func TestFileStore_RenderTreeFromCheckpoint(t *testing.T) {
 		t.Fatalf("expected mermaid rooted at cp1 without old1:\n%s", mermaid)
 	}
 }
+
+func TestFileStore_MarkVerifiedAndLastVerifiedID(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := store.AppendNode(StepNode{ID: "s1", SnapshotID: "snap_1", Note: "init"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MarkVerified(s1.ID, "go test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "s2", SnapshotID: "snap_2", Note: "wip-broken"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := store.LastVerifiedID(); got != "s1" {
+		t.Fatalf("LastVerifiedID() = %q, want s1", got)
+	}
+
+	// Reload from disk to verify OpVerify persistence.
+	reloaded, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.LastVerifiedID(); got != "s1" {
+		t.Fatalf("reloaded LastVerifiedID() = %q, want s1", got)
+	}
+	ascii, err := reloaded.RenderTree(TreeASCII)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ascii, "[green]") {
+		t.Fatalf("expected [green] badge in tree output:\n%s", ascii)
+	}
+}

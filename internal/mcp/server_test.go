@@ -237,3 +237,37 @@ func TestServer_Apply(t *testing.T) {
 		t.Fatalf("unexpected rewit_apply result: %+v", applyResp.Result)
 	}
 }
+
+func TestServer_LastGreenRewind(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "app.txt")
+	if err := os.WriteFile(f, []byte("green"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	var out bytes.Buffer
+	reqs1 := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"green-base","green":true}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs1), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(f, []byte("broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	reqs2 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"bad"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_rewind","arguments":{"last_green":true}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs2), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "green" {
+		t.Fatalf("expected app.txt=green after last_green rewind, got %q", got)
+	}
+}

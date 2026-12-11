@@ -198,6 +198,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			SessionID:      strArg(args, "session_id"),
 			TraceID:        strArg(args, "trace_id"),
 			Note:           strArg(args, "note"),
+			Verified:       boolArg(args, "green"),
 		})
 		if err != nil {
 			return errorResult(err)
@@ -210,6 +211,12 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			return errorResult(err)
 		}
 		target := strArg(args, "target")
+		if boolArg(args, "last_green") {
+			target = dagStore.LastVerifiedID()
+			if target == "" {
+				return errorResult(fmt.Errorf("no verified/green step found on active timeline"))
+			}
+		}
 		node, err := dagStore.Rewind(target)
 		if err != nil {
 			return errorResult(err)
@@ -763,18 +770,19 @@ func toolDefinitions() []toolDef {
 					"conv_id":    map[string]any{"type": "string"},
 					"session_id": map[string]any{"type": "string"},
 					"trace_id":   map[string]any{"type": "string"},
+					"green":      map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			Name:        "rewit_rewind",
-			Description: "Rewind active timeline head to target step ID and restore workspace from its snapshot.",
+			Description: "Rewind active timeline head to target step ID (or last_green safe-point) and restore workspace from its snapshot.",
 			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"target"},
+				"type": "object",
 				"properties": map[string]any{
-					"workspace": wsProp,
-					"target":    map[string]any{"type": "string", "description": "Step ID to rewind to"},
+					"workspace":  wsProp,
+					"target":     map[string]any{"type": "string", "description": "Step ID to rewind to"},
+					"last_green": map[string]any{"type": "boolean", "description": "Rewind to most recent verified/green step"},
 				},
 			},
 		},
