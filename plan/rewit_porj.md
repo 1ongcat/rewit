@@ -61,7 +61,7 @@ M1: snapshot  ──▶  M2: dag  ──▶  M3: replay  ──▶  M4: diff  �
 | 階段 | 套件 | 職責 | 目前進度 |
 | :--- | :--- | :--- | :--- |
 | **M1** | `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`） | `Store`、`Compress`/`Archive` 與 CLI 已完成並通過測試 |
-| **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | 型別與 `Store` 介面已開 |
+| **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | `FileStore`、`oplog.jsonl`、CLI（`step`/`rewind`/`fork`/`log`）已完成並通過測試 |
 | **M3** | `internal/replay` | Tool I/O 錄影與存根重播（`ModeRecord` / `ModeStub`） | 型別骨架已開 |
 | **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案與 Typed Delta 比對 | 型別骨架已開 |
 | **M5** | `internal/truth` | 沿因果邊標記 `active` / `stale` / `superseded` 與未達快照 GC | 型別骨架已開 |

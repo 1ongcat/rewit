@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"rewit/internal/dag"
 	"rewit/internal/snapshot"
 )
 
@@ -93,5 +94,73 @@ func TestCLI_SnapshotWorkflow(t *testing.T) {
 	out.Reset()
 	if err := run([]string{"snapshot", "delete", "-C", ws, "s1"}, &out, &errBuf); err != nil {
 		t.Fatalf("delete failed: %v", err)
+	}
+}
+
+func TestCLI_TimelineWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	mainFile := filepath.Join(ws, "main.txt")
+	if err := os.WriteFile(mainFile, []byte("step-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+
+	// step 1
+	if err := run([]string{"step", "-C", ws, "-conv", "conv-1", "-session", "sess-1", "-note", "v1", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v (%s)", err, errBuf.String())
+	}
+	var s1 dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &s1); err != nil {
+		t.Fatalf("decode step 1: %v", err)
+	}
+
+	// mutate and step 2
+	if err := os.WriteFile(mainFile, []byte("step-2-broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "v2", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	// fork from step 1 with APFS worktree clone
+	forkDir := filepath.Join(t.TempDir(), "alt-ws")
+	out.Reset()
+	if err := run([]string{"fork", "-C", ws, "-dir", forkDir, "-json", s1.ID, "alt"}, &out, &errBuf); err != nil {
+		t.Fatalf("fork failed: %v (%s)", err, errBuf.String())
+	}
+	gotFork, err := os.ReadFile(filepath.Join(forkDir, "main.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotFork) != "step-1" {
+		t.Fatalf("fork worktree = %q, want step-1", gotFork)
+	}
+
+	// rewind main workspace back to step 1
+	out.Reset()
+	if err := run([]string{"rewind", "-C", ws, "-json", s1.ID}, &out, &errBuf); err != nil {
+		t.Fatalf("rewind failed: %v", err)
+	}
+	gotWS, err := os.ReadFile(mainFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotWS) != "step-1" {
+		t.Fatalf("rewound workspace = %q, want step-1", gotWS)
+	}
+
+	// log -all should contain 3 nodes (s1, s2, fork)
+	out.Reset()
+	if err := run([]string{"log", "-C", ws, "-all", "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("log failed: %v", err)
+	}
+	var nodes []dag.StepNode
+	if err := json.Unmarshal(out.Bytes(), &nodes); err != nil {
+		t.Fatalf("decode log: %v", err)
+	}
+	if len(nodes) != 3 {
+		t.Fatalf("expected 3 nodes in log -all, got %d", len(nodes))
 	}
 }

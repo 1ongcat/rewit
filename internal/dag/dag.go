@@ -1,16 +1,67 @@
 // Package dag models the causal timeline tree (steps, branches, rewind, fork).
 package dag
 
-import "time"
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultBranch is the initial timeline branch name.
+	DefaultBranch = "main"
+	storeDirName  = ".rewit"
+	oplogFileName = "oplog.jsonl"
+)
+
+var (
+	// ErrNotFound is returned when a requested step node does not exist.
+	ErrNotFound = errors.New("dag: node not found")
+	// ErrDuplicateID is returned when appending a node with an existing ID.
+	ErrDuplicateID = errors.New("dag: duplicate node id")
+	// ErrInvalidBranch is returned when a branch name is empty or invalid.
+	ErrInvalidBranch = errors.New("dag: invalid branch name")
+	// ErrBranchExists is returned when forking into an already existing branch.
+	ErrBranchExists = errors.New("dag: branch already exists")
+)
+
+// OpKind identifies an append-only operation in oplog.jsonl.
+type OpKind string
+
+const (
+	OpStep   OpKind = "step"
+	OpRewind OpKind = "rewind"
+	OpFork   OpKind = "fork"
+)
 
 // StepNode represents a single causal node in the rewit timeline DAG.
 type StepNode struct {
-	ID         string    `json:"id"`
-	ParentID   string    `json:"parent_id,omitempty"`
-	Branch     string    `json:"branch"`
-	SnapshotID string    `json:"snapshot_id"`
-	TraceID    string    `json:"trace_id,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID             string    `json:"id"`
+	ParentID       string    `json:"parent_id,omitempty"`
+	Branch         string    `json:"branch"`
+	SnapshotID     string    `json:"snapshot_id"`
+	ConversationID string    `json:"conversation_id,omitempty"`
+	SessionID      string    `json:"session_id,omitempty"`
+	TraceID        string    `json:"trace_id,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// OplogEntry represents one immutable line in .rewit/oplog.jsonl.
+type OplogEntry struct {
+	Op        OpKind    `json:"op"`
+	Node      *StepNode `json:"node,omitempty"`
+	TargetID  string    `json:"target_id,omitempty"`
+	Branch    string    `json:"branch"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 // Store persists and queries causal timeline nodes.
@@ -18,4 +69,354 @@ type Store interface {
 	Append(node StepNode) error
 	Get(id string) (StepNode, error)
 	Fork(fromID, newBranch string) (StepNode, error)
+}
+
+// FileStore is a zero-CGO append-only JSONL DAG store backed by .rewit/oplog.jsonl.
+type FileStore struct {
+	mu           sync.RWMutex
+	OplogPath    string
+	nodes        map[string]StepNode
+	children     map[string][]string
+	branches     map[string]string
+	order        []string
+	activeBranch string
+}
+
+// NewFileStore opens or initializes a FileStore at <workspaceRoot>/.rewit/oplog.jsonl
+// and replays existing entries into the in-memory index.
+func NewFileStore(workspaceRoot string) (*FileStore, error) {
+	if workspaceRoot == "" {
+		return nil, errors.New("dag: workspaceRoot must be non-empty")
+	}
+	absRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("dag: resolve workspace root: %w", err)
+	}
+	fs := &FileStore{
+		OplogPath:    filepath.Join(absRoot, storeDirName, oplogFileName),
+		nodes:        make(map[string]StepNode),
+		children:     make(map[string][]string),
+		branches:     make(map[string]string),
+		activeBranch: DefaultBranch,
+	}
+	if err := fs.load(); err != nil {
+		return nil, err
+	}
+	return fs, nil
+}
+
+// Append records a new causal StepNode on its branch (defaulting to activeBranch)
+// and persists an OpStep entry to oplog.jsonl.
+func (s *FileStore) Append(node StepNode) error {
+	_, err := s.AppendNode(node)
+	return err
+}
+
+// AppendNode is like Append but returns the normalized StepNode (with generated ID/CreatedAt/ParentID).
+func (s *FileStore) AppendNode(node StepNode) (StepNode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if node.SnapshotID == "" {
+		return StepNode{}, errors.New("dag: snapshot_id must be non-empty")
+	}
+	if node.Branch == "" {
+		node.Branch = s.activeBranch
+	}
+	if err := validateBranch(node.Branch); err != nil {
+		return StepNode{}, err
+	}
+	if node.ID == "" {
+		id, err := generateID("step")
+		if err != nil {
+			return StepNode{}, err
+		}
+		node.ID = id
+	}
+	if _, exists := s.nodes[node.ID]; exists {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrDuplicateID, node.ID)
+	}
+	if node.ParentID == "" {
+		if headID, ok := s.branches[node.Branch]; ok {
+			node.ParentID = headID
+		}
+	} else if _, ok := s.nodes[node.ParentID]; !ok {
+		return StepNode{}, fmt.Errorf("%w: parent %s", ErrNotFound, node.ParentID)
+	}
+	if node.CreatedAt.IsZero() {
+		node.CreatedAt = time.Now().UTC()
+	}
+
+	entry := OplogEntry{
+		Op:        OpStep,
+		Node:      &node,
+		Branch:    node.Branch,
+		Timestamp: node.CreatedAt,
+	}
+	if err := s.writeEntry(entry); err != nil {
+		return StepNode{}, err
+	}
+	s.applyEntry(entry)
+	return node, nil
+}
+
+// Get returns the StepNode identified by id.
+func (s *FileStore) Get(id string) (StepNode, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	node, ok := s.nodes[id]
+	if !ok {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return node, nil
+}
+
+// Fork creates a new branch rooted at fromID (sharing its SnapshotID) and switches activeBranch.
+func (s *FileStore) Fork(fromID, newBranch string) (StepNode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := validateBranch(newBranch); err != nil {
+		return StepNode{}, err
+	}
+	if _, exists := s.branches[newBranch]; exists {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrBranchExists, newBranch)
+	}
+	parent, ok := s.nodes[fromID]
+	if !ok {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrNotFound, fromID)
+	}
+
+	id, err := generateID("step")
+	if err != nil {
+		return StepNode{}, err
+	}
+	now := time.Now().UTC()
+	forkNode := StepNode{
+		ID:             id,
+		ParentID:       parent.ID,
+		Branch:         newBranch,
+		SnapshotID:     parent.SnapshotID,
+		ConversationID: parent.ConversationID,
+		SessionID:      parent.SessionID,
+		TraceID:        parent.TraceID,
+		Note:           fmt.Sprintf("forked from %s (%s)", parent.ID, parent.Branch),
+		CreatedAt:      now,
+	}
+
+	entry := OplogEntry{
+		Op:        OpFork,
+		Node:      &forkNode,
+		TargetID:  parent.ID,
+		Branch:    newBranch,
+		Timestamp: now,
+	}
+	if err := s.writeEntry(entry); err != nil {
+		return StepNode{}, err
+	}
+	s.applyEntry(entry)
+	return forkNode, nil
+}
+
+// Rewind moves the active branch head to targetID and appends an OpRewind entry to oplog.jsonl.
+func (s *FileStore) Rewind(targetID string) (StepNode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	target, ok := s.nodes[targetID]
+	if !ok {
+		return StepNode{}, fmt.Errorf("%w: %s", ErrNotFound, targetID)
+	}
+
+	entry := OplogEntry{
+		Op:        OpRewind,
+		TargetID:  target.ID,
+		Branch:    target.Branch,
+		Timestamp: time.Now().UTC(),
+	}
+	if err := s.writeEntry(entry); err != nil {
+		return StepNode{}, err
+	}
+	s.applyEntry(entry)
+	return target, nil
+}
+
+// Head returns the current head node of the active branch.
+func (s *FileStore) Head() (StepNode, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	headID, ok := s.branches[s.activeBranch]
+	if !ok {
+		return StepNode{}, false
+	}
+	node, exists := s.nodes[headID]
+	return node, exists
+}
+
+// Branches returns a copy of branch->headID map and the current active branch name.
+func (s *FileStore) Branches() (map[string]string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make(map[string]string, len(s.branches))
+	for k, v := range s.branches {
+		out[k] = v
+	}
+	return out, s.activeBranch
+}
+
+// Log returns timeline nodes. If branch is non-empty, it walks the causal chain
+// from that branch's head to root (returned oldest-first). If branch is empty,
+// all recorded nodes are returned in append order.
+func (s *FileStore) Log(branch string) ([]StepNode, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if branch == "" {
+		out := make([]StepNode, 0, len(s.order))
+		for _, id := range s.order {
+			out = append(out, s.nodes[id])
+		}
+		return out, nil
+	}
+
+	headID, ok := s.branches[branch]
+	if !ok {
+		return nil, nil
+	}
+	return s.ancestorsLocked(headID)
+}
+
+// Ancestors returns the causal path from the root node down to id.
+func (s *FileStore) Ancestors(id string) ([]StepNode, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ancestorsLocked(id)
+}
+
+// Children returns direct child nodes of id in append order.
+func (s *FileStore) Children(id string) ([]StepNode, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, ok := s.nodes[id]; !ok {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	childIDs := s.children[id]
+	out := make([]StepNode, 0, len(childIDs))
+	for _, cid := range childIDs {
+		out = append(out, s.nodes[cid])
+	}
+	return out, nil
+}
+
+func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
+	if _, ok := s.nodes[id]; !ok {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	var rev []StepNode
+	cur := id
+	for cur != "" {
+		n, ok := s.nodes[cur]
+		if !ok {
+			break
+		}
+		rev = append(rev, n)
+		cur = n.ParentID
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev, nil
+}
+
+func (s *FileStore) load() error {
+	f, err := os.Open(s.OplogPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("dag: open oplog: %w", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var entry OplogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return fmt.Errorf("dag: parse oplog line %d: %w", lineNum, err)
+		}
+		s.applyEntry(entry)
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("dag: scan oplog: %w", err)
+	}
+	return nil
+}
+
+func (s *FileStore) writeEntry(entry OplogEntry) error {
+	if err := os.MkdirAll(filepath.Dir(s.OplogPath), 0o755); err != nil {
+		return fmt.Errorf("dag: create oplog dir: %w", err)
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("dag: marshal oplog entry: %w", err)
+	}
+	data = append(data, '\n')
+
+	f, err := os.OpenFile(s.OplogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("dag: open oplog for append: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("dag: append oplog: %w", err)
+	}
+	return f.Close()
+}
+
+func (s *FileStore) applyEntry(entry OplogEntry) {
+	switch entry.Op {
+	case OpStep, OpFork:
+		if entry.Node == nil {
+			return
+		}
+		n := *entry.Node
+		s.nodes[n.ID] = n
+		s.order = append(s.order, n.ID)
+		if n.ParentID != "" {
+			s.children[n.ParentID] = append(s.children[n.ParentID], n.ID)
+		}
+		s.branches[n.Branch] = n.ID
+		s.activeBranch = n.Branch
+	case OpRewind:
+		if entry.TargetID != "" && entry.Branch != "" {
+			s.branches[entry.Branch] = entry.TargetID
+			s.activeBranch = entry.Branch
+		}
+	}
+}
+
+func validateBranch(branch string) error {
+	if strings.TrimSpace(branch) == "" || strings.ContainsAny(branch, " \t\r\n/\\") {
+		return fmt.Errorf("%w: %q", ErrInvalidBranch, branch)
+	}
+	return nil
+}
+
+func generateID(prefix string) (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("dag: generate id: %w", err)
+	}
+	return fmt.Sprintf("%s_%s_%s", prefix, time.Now().UTC().Format("20060102T150405"), hex.EncodeToString(b[:])), nil
 }

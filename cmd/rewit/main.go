@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"rewit/internal/dag"
 	"rewit/internal/snapshot"
 )
 
@@ -27,11 +28,19 @@ func run(args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "snapshot":
 		return runSnapshot(args[1:], stdout, stderr)
+	case "step":
+		return runStep(args[1:], stdout, stderr)
+	case "rewind":
+		return runRewind(args[1:], stdout, stderr)
+	case "fork":
+		return runFork(args[1:], stdout, stderr)
+	case "log":
+		return runLog(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log)", args[0])
 	}
 }
 
@@ -39,7 +48,11 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "rewit: causal epistemic runtime")
 	fmt.Fprintln(w, "usage: rewit <command> [args]")
 	fmt.Fprintln(w, "commands:")
-	fmt.Fprintln(w, "  snapshot    manage zero-copy APFS workspace snapshots")
+	fmt.Fprintln(w, "  step        capture APFS snapshot and append a causal DAG node")
+	fmt.Fprintln(w, "  rewind      rewind timeline head and restore workspace from snapshot")
+	fmt.Fprintln(w, "  fork        fork a new branch from a historical step")
+	fmt.Fprintln(w, "  log         inspect causal timeline nodes")
+	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 }
 
 func runSnapshot(args []string, stdout, stderr io.Writer) error {
@@ -174,4 +187,160 @@ func parseOptions(raw string) snapshot.Options {
 		}
 	}
 	return snapshot.Options{Ignore: ignore}
+}
+
+func runStep(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("step", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	branch := fs.String("branch", "", "branch name (defaults to active branch)")
+	convID := fs.String("conv", "", "conversation ID")
+	sessionID := fs.String("session", "", "session ID")
+	traceID := fs.String("trace", "", "trace ID")
+	note := fs.String("note", "", "step note")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	snapInfo, err := snapStore.Create("", parseOptions(*ignoreFlag))
+	if err != nil {
+		return err
+	}
+	node, err := dagStore.AppendNode(dag.StepNode{
+		Branch:         *branch,
+		SnapshotID:     snapInfo.ID,
+		ConversationID: *convID,
+		SessionID:      *sessionID,
+		TraceID:        *traceID,
+		Note:           *note,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(node)
+	}
+	fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\n", node.ID, node.Branch, node.SnapshotID)
+	return nil
+}
+
+func runRewind(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("rewind", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: rewit rewind [-C dir] <step-id>")
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	target, err := dagStore.Rewind(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if err := snapStore.Restore(target.SnapshotID, parseOptions(*ignoreFlag)); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(target)
+	}
+	fmt.Fprintf(stdout, "rewound to %s (branch=%s, snapshot=%s)\n", target.ID, target.Branch, target.SnapshotID)
+	return nil
+}
+
+func runFork(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	forkDir := fs.String("dir", "", "optional APFS clone destination directory for parallel worktree")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("usage: rewit fork [-C dir] [-dir worktree] <from-step-id> <new-branch>")
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	forkNode, err := dagStore.Fork(fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	if *forkDir != "" {
+		snapStore, err := snapshot.NewStore(*ws)
+		if err != nil {
+			return err
+		}
+		if err := snapStore.Fork(forkNode.SnapshotID, *forkDir, parseOptions(*ignoreFlag)); err != nil {
+			return err
+		}
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(forkNode)
+	}
+	fmt.Fprintf(stdout, "%s\tbranch=%s\tparent=%s\tsnapshot=%s\n", forkNode.ID, forkNode.Branch, forkNode.ParentID, forkNode.SnapshotID)
+	return nil
+}
+
+func runLog(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	branch := fs.String("branch", "", "branch name (defaults to active branch)")
+	all := fs.Bool("all", false, "list all nodes across branches in append order")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	targetBranch := *branch
+	if *all {
+		targetBranch = ""
+	} else if targetBranch == "" {
+		_, active := dagStore.Branches()
+		targetBranch = active
+	}
+
+	nodes, err := dagStore.Log(targetBranch)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(nodes)
+	}
+	for _, n := range nodes {
+		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, n.Note)
+	}
+	return nil
 }

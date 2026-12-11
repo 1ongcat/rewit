@@ -1,0 +1,160 @@
+package dag
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestFileStore_StepForkRewindAndReload(t *testing.T) {
+	ws := t.TempDir()
+
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatalf("NewFileStore failed: %v", err)
+	}
+
+	// Empty store has no head.
+	if _, ok := store.Head(); ok {
+		t.Fatal("expected no head in empty store")
+	}
+
+	// Step 1 on main.
+	n1, err := store.AppendNode(StepNode{
+		ID:             "s1",
+		SnapshotID:     "snap_1",
+		ConversationID: "conv_abc",
+		SessionID:      "sess_1",
+		TraceID:        "trace_1",
+		Note:           "initial edit",
+	})
+	if err != nil {
+		t.Fatalf("AppendNode s1 failed: %v", err)
+	}
+	if n1.Branch != DefaultBranch || n1.ParentID != "" {
+		t.Fatalf("unexpected n1: %+v", n1)
+	}
+
+	// Step 2 auto-links ParentID -> s1.
+	n2, err := store.AppendNode(StepNode{
+		ID:         "s2",
+		SnapshotID: "snap_2",
+	})
+	if err != nil {
+		t.Fatalf("AppendNode s2 failed: %v", err)
+	}
+	if n2.ParentID != "s1" || n2.Branch != DefaultBranch {
+		t.Fatalf("unexpected n2: %+v", n2)
+	}
+
+	// Fork from s1 into branch "alt".
+	forkNode, err := store.Fork("s1", "alt")
+	if err != nil {
+		t.Fatalf("Fork failed: %v", err)
+	}
+	if forkNode.ParentID != "s1" || forkNode.SnapshotID != "snap_1" || forkNode.Branch != "alt" {
+		t.Fatalf("unexpected forkNode: %+v", forkNode)
+	}
+	if forkNode.ConversationID != "conv_abc" {
+		t.Fatalf("expected fork to inherit ConversationID, got %q", forkNode.ConversationID)
+	}
+
+	// Step 3 on active branch "alt".
+	n3, err := store.AppendNode(StepNode{
+		ID:         "s3",
+		SnapshotID: "snap_3",
+	})
+	if err != nil {
+		t.Fatalf("AppendNode s3 failed: %v", err)
+	}
+	if n3.Branch != "alt" || n3.ParentID != forkNode.ID {
+		t.Fatalf("unexpected n3: %+v", n3)
+	}
+
+	// Rewind back to s1 on main.
+	rewound, err := store.Rewind("s1")
+	if err != nil {
+		t.Fatalf("Rewind failed: %v", err)
+	}
+	if rewound.ID != "s1" {
+		t.Fatalf("rewound = %q, want s1", rewound.ID)
+	}
+	head, ok := store.Head()
+	if !ok || head.ID != "s1" || head.Branch != DefaultBranch {
+		t.Fatalf("unexpected head after rewind: ok=%v, head=%+v", ok, head)
+	}
+
+	// Step 4 after rewind on main should have ParentID == s1.
+	n4, err := store.AppendNode(StepNode{
+		ID:         "s4",
+		SnapshotID: "snap_4",
+	})
+	if err != nil {
+		t.Fatalf("AppendNode s4 failed: %v", err)
+	}
+	if n4.ParentID != "s1" {
+		t.Fatalf("expected s4 ParentID=s1, got %q", n4.ParentID)
+	}
+
+	// Reload from disk and verify full state matches.
+	reloaded, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatalf("reload NewFileStore failed: %v", err)
+	}
+	reloadedHead, ok := reloaded.Head()
+	if !ok || reloadedHead.ID != "s4" {
+		t.Fatalf("reloaded head = %+v (ok=%v), want s4", reloadedHead, ok)
+	}
+
+	mainLog, err := reloaded.Log(DefaultBranch)
+	if err != nil {
+		t.Fatalf("Log(main) failed: %v", err)
+	}
+	if len(mainLog) != 2 || mainLog[0].ID != "s1" || mainLog[1].ID != "s4" {
+		t.Fatalf("unexpected main log after rewind: %+v", mainLog)
+	}
+
+	allLog, err := reloaded.Log("")
+	if err != nil {
+		t.Fatalf("Log(\"\") failed: %v", err)
+	}
+	if len(allLog) != 5 {
+		t.Fatalf("expected 5 total nodes in oplog, got %d", len(allLog))
+	}
+
+	children, err := reloaded.Children("s1")
+	if err != nil {
+		t.Fatalf("Children(s1) failed: %v", err)
+	}
+	if len(children) != 3 {
+		t.Fatalf("expected 3 children of s1 (s2, forkNode, s4), got %d", len(children))
+	}
+}
+
+func TestFileStore_ValidationAndErrors(t *testing.T) {
+	store, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Append(StepNode{ID: "s1", SnapshotID: "snap_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(StepNode{ID: "s1", SnapshotID: "snap_2"}); !errors.Is(err, ErrDuplicateID) {
+		t.Fatalf("expected ErrDuplicateID, got: %v", err)
+	}
+	if err := store.Append(StepNode{ID: "s2", ParentID: "missing", SnapshotID: "snap_2"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing parent, got: %v", err)
+	}
+	if _, err := store.Fork("missing", "b2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for fork source, got: %v", err)
+	}
+	if _, err := store.Fork("s1", DefaultBranch); !errors.Is(err, ErrBranchExists) {
+		t.Fatalf("expected ErrBranchExists, got: %v", err)
+	}
+	if _, err := store.Fork("s1", "bad/branch"); !errors.Is(err, ErrInvalidBranch) {
+		t.Fatalf("expected ErrInvalidBranch, got: %v", err)
+	}
+	if _, err := store.Rewind("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for rewind, got: %v", err)
+	}
+}
