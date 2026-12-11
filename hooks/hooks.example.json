@@ -1,0 +1,23 @@
+{
+  "rewit-timeline": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Volumes/XG6/rewit/hooks/rewit-hook.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

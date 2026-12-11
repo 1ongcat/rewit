@@ -22,3 +22,7 @@ check: fmt-check vet lint test
 
 build:
     go build -trimpath -ldflags="-s -w" -o bin/rewit ./cmd/rewit
+
+install: build
+    mkdir -p ~/.local/bin
+    cp bin/rewit ~/.local/bin/rewit
