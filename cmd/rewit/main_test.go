@@ -477,3 +477,40 @@ func TestCLI_HookWorkflow(t *testing.T) {
 		t.Fatalf("expected delta snapshot with parent=%s changed=0, got %+v", res1.Step.SnapshotID, info2)
 	}
 }
+
+func TestCLI_HandoffWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	goFile := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(goFile, []byte("package main\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "v1"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+
+	if err := os.WriteFile(goFile, []byte("package main\nfunc Hello() {}\nfunc World() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "v2"}, &out, &errBuf); err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{"handoff", "-C", ws, "-json"}, &out, &errBuf); err != nil {
+		t.Fatalf("handoff json failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"World"`) || !strings.Contains(out.String(), `"added"`) {
+		t.Fatalf("expected added symbol World in handoff json:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"handoff", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("handoff markdown failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "# Rewit State Handoff") || !strings.Contains(out.String(), "**World**") {
+		t.Fatalf("expected markdown handoff output:\n%s", out.String())
+	}
+}

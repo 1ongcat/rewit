@@ -12,6 +12,7 @@ import (
 
 	"rewit/internal/dag"
 	"rewit/internal/diff"
+	"rewit/internal/handoff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
@@ -53,13 +54,15 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runTruth(args[1:], stdout, stderr)
 	case "tree":
 		return runTree(args[1:], stdout, stderr)
+	case "handoff":
+		return runHandoff(args[1:], stdout, stderr)
 	case "hook":
 		return runHook(args[1:], stdin, stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, hook)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, handoff, hook)", args[0])
 	}
 }
 
@@ -74,6 +77,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  tree        render causal DAG as ASCII tree or Mermaid diagram")
 	fmt.Fprintln(w, "  replay      record or stub-replay tool I/O")
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
+	fmt.Fprintln(w, "  handoff     generate a typed state handoff pack for subagent delegation")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
@@ -872,6 +876,108 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	} else {
 		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\n", node.ID, node.Branch, node.SnapshotID)
 	}
+	return nil
+}
+
+func runHandoff(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("handoff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	baseRef := fs.String("base", "", "base step ID or branch (defaults to target parent)")
+	targetRef := fs.String("target", "", "target step ID or branch (defaults to active HEAD)")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
+	format := fs.String("format", "markdown", "output format: markdown | json")
+	jsonOut := fs.Bool("json", false, "output JSON (shorthand for -format json)")
+	outFile := fs.String("o", "", "optional output file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	replayStore, err := replay.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	var targetNode dag.StepNode
+	if *targetRef != "" {
+		targetNode, err = resolveNodeRef(dagStore, *targetRef)
+		if err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		targetNode, ok = dagStore.Head()
+		if !ok {
+			return fmt.Errorf("rewit handoff: no active head in %s", *ws)
+		}
+	}
+
+	var baseNode dag.StepNode
+	if *baseRef != "" {
+		baseNode, err = resolveNodeRef(dagStore, *baseRef)
+		if err != nil {
+			return err
+		}
+	} else if targetNode.ParentID != "" {
+		baseNode, err = dagStore.Get(targetNode.ParentID)
+		if err != nil {
+			return err
+		}
+	}
+
+	pack, err := handoff.Build(context.Background(), handoff.BuildOptions{
+		BaseNode:       baseNode,
+		TargetNode:     targetNode,
+		SnapStore:      snapStore,
+		ReplayStore:    replayStore,
+		TruthStore:     truthStore,
+		Ignore:         parseOptions(*ignoreFlag).Ignore,
+		WithStructural: *structural,
+	})
+	if err != nil {
+		return err
+	}
+
+	outFormat := *format
+	if *jsonOut {
+		outFormat = "json"
+	}
+
+	var rendered string
+	switch outFormat {
+	case "json":
+		data, err := json.MarshalIndent(pack, "", "  ")
+		if err != nil {
+			return fmt.Errorf("rewit handoff: encode json: %w", err)
+		}
+		rendered = string(data) + "\n"
+	case "markdown", "md":
+		rendered = handoff.RenderMarkdown(pack)
+	default:
+		return fmt.Errorf("rewit handoff: unknown format %q (expected markdown or json)", outFormat)
+	}
+
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, []byte(rendered), 0o644); err != nil {
+			return fmt.Errorf("rewit handoff: write %s: %w", *outFile, err)
+		}
+		fmt.Fprintf(stdout, "wrote handoff (%s) to %s\n", outFormat, *outFile)
+		return nil
+	}
+	fmt.Fprint(stdout, rendered)
 	return nil
 }
 
