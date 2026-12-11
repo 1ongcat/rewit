@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 13 {
-		t.Fatalf("expected 13 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 14 {
+		t.Fatalf("expected 14 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -178,5 +178,62 @@ func TestServer_Summarize(t *testing.T) {
 	}
 	if sumResp.Result.IsError || !strings.Contains(sumResp.Result.Content[0].Text, "[modified] work.go") {
 		t.Fatalf("unexpected summarize result: %+v", sumResp.Result)
+	}
+}
+
+func TestServer_Apply(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	var out bytes.Buffer
+	reqs1 := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"base"}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs1), &out); err != nil {
+		t.Fatal(err)
+	}
+	var stepResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &stepResp); err != nil {
+		t.Fatal(err)
+	}
+	var stepNode struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(stepResp.Result.Content[0].Text), &stepNode); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	reqs2 := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_fork","arguments":{"from":"` + stepNode.ID + `","branch":"exp"}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs2), &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("from-exp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	reqs3 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_step","arguments":{"branch":"exp","note":"exp-b"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rewit_rewind","arguments":{"target":"` + stepNode.ID + `"}}}` + "\n",
+	}, "\n")
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs3), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	reqs4 := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rewit_apply","arguments":{"target":"exp"}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs4), &out); err != nil {
+		t.Fatal(err)
+	}
+	var applyResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &applyResp); err != nil {
+		t.Fatal(err)
+	}
+	if applyResp.Result.IsError || !strings.Contains(applyResp.Result.Content[0].Text, `"b.txt"`) {
+		t.Fatalf("unexpected rewit_apply result: %+v", applyResp.Result)
 	}
 }

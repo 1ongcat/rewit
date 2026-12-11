@@ -141,3 +141,84 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestApplyNodes_SelectiveNetDiff(t *testing.T) {
+	ws := t.TempDir()
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(ws, "keep.txt"), "v1")
+	writeFile(t, filepath.Join(ws, "drop.txt"), "old")
+	s1, err := snapStore.Create("", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, err := dagStore.AppendNode(dag.StepNode{SnapshotID: s1.ID, Note: "base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fork exp branch: modify keep.txt, add feature.txt, delete drop.txt.
+	if _, err := dagStore.Fork(n1.ID, "exp"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ws, "keep.txt"), "v2-from-exp")
+	writeFile(t, filepath.Join(ws, "feature.txt"), "feat")
+	if err := os.Remove(filepath.Join(ws, "drop.txt")); err != nil {
+		t.Fatal(err)
+	}
+	sExp, err := snapStore.Create("", snapshot.Options{ParentID: s1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nExp, err := dagStore.AppendNode(dag.StepNode{Branch: "exp", SnapshotID: sExp.ID, Note: "exp changes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewind workspace back to n1 and add an unrelated file on main.
+	if err := snapStore.Restore(s1.ID, snapshot.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dagStore.Rewind(n1.ID); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ws, "main_only.txt"), "stay")
+
+	// Apply only feature.txt and drop.txt from exp (leaving keep.txt at v1 and main_only.txt intact).
+	base := FindBaseNode(dagStore, nExp)
+	if base.ID != n1.ID {
+		t.Fatalf("FindBaseNode = %s, want %s", base.ID, n1.ID)
+	}
+	rep, err := ApplyNodes(ApplyOptions{
+		BaseNode:   base,
+		TargetNode: nExp,
+		SnapStore:  snapStore,
+		Paths:      []string{"feature.txt", "drop.txt"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyNodes failed: %v", err)
+	}
+	if len(rep.Applied) != 2 {
+		t.Fatalf("expected 2 applied deltas, got %+v", rep.Applied)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(ws, "feature.txt")); err != nil || string(got) != "feat" {
+		t.Fatalf("expected feature.txt=feat, got %q (%v)", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drop.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected drop.txt deleted, got: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "keep.txt")); err != nil || string(got) != "v1" {
+		t.Fatalf("expected keep.txt untouched (v1), got %q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "main_only.txt")); err != nil || string(got) != "stay" {
+		t.Fatalf("expected main_only.txt untouched (stay), got %q (%v)", got, err)
+	}
+}

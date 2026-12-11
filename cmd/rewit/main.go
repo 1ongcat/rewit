@@ -63,6 +63,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runHandoff(args[1:], stdout, stderr)
 	case "summarize":
 		return runSummarize(args[1:], stdout, stderr)
+	case "apply":
+		return runApply(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -1239,6 +1241,109 @@ func runSummarize(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	fmt.Fprint(stdout, rendered)
+	return nil
+}
+
+type applyResult struct {
+	Report diff.ApplyReport `json:"report"`
+	Step   *dag.StepNode    `json:"step,omitempty"`
+}
+
+func runApply(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	baseRef := fs.String("base", "", "base step ID or branch (defaults to LCA or latest checkpoint)")
+	targetRef := fs.String("target", "", "target step ID or branch to apply")
+	pathsFlag := fs.String("path", "", "comma-separated relative paths or prefixes to apply")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	note := fs.String("note", "", "optional step note")
+	noStep := fs.Bool("no-step", false, "do not record a new causal step after applying")
+	dryRun := fs.Bool("dry-run", false, "preview net file deltas without modifying workspace")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	target := *targetRef
+	if target == "" && fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	if target == "" {
+		return fmt.Errorf("rewit apply: target step or branch is required")
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	targetNode, err := resolveNodeRef(dagStore, target)
+	if err != nil {
+		return err
+	}
+	var baseNode dag.StepNode
+	if *baseRef != "" {
+		baseNode, err = resolveNodeRef(dagStore, *baseRef)
+		if err != nil {
+			return err
+		}
+	} else {
+		baseNode = diff.FindBaseNode(dagStore, targetNode)
+	}
+
+	report, err := diff.ApplyNodes(diff.ApplyOptions{
+		BaseNode:   baseNode,
+		TargetNode: targetNode,
+		SnapStore:  snapStore,
+		Paths:      splitCSV(*pathsFlag),
+		Ignore:     parseOptions(*ignoreFlag).Ignore,
+		DryRun:     *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	res := applyResult{Report: report}
+	if !*dryRun && !*noStep && len(report.Applied) > 0 {
+		parentSnap := headSnapshotID(dagStore, "")
+		snapInfo, err := snapStore.Create("", snapshot.Options{
+			ParentID: parentSnap,
+			Ignore:   parseOptions(*ignoreFlag).Ignore,
+		})
+		if err != nil {
+			return err
+		}
+		stepNote := *note
+		if stepNote == "" {
+			stepNote = fmt.Sprintf("apply %s (%d files)", target, len(report.Applied))
+		}
+		node, err := dagStore.AppendNode(dag.StepNode{
+			SnapshotID: snapInfo.ID,
+			GitRef:     snapInfo.GitRef,
+			Note:       stepNote,
+		})
+		if err != nil {
+			return err
+		}
+		res.Step = &node
+	}
+
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(res)
+	}
+	fmt.Fprintf(stdout, "apply %s..%s\tfiles=%d\tdry_run=%v\n",
+		report.BaseNodeID, report.TargetNodeID, len(report.Applied), report.DryRun)
+	for _, f := range report.Applied {
+		fmt.Fprintf(stdout, "  [%s] %s\n", f.Status, f.Path)
+	}
+	if res.Step != nil {
+		fmt.Fprintf(stdout, "recorded step %s (%s)\n", res.Step.ID, res.Step.Note)
+	}
 	return nil
 }
 

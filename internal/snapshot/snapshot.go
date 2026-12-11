@@ -168,6 +168,73 @@ func (s *Store) Restore(id string, opts Options) error {
 	return s.materializeManifest(m, s.WorkspaceRoot)
 }
 
+// ApplyFile copies a single relative path from snapshot id into WorkspaceRoot
+// using APFS COW clonefile (preserving .git and .rewit boundaries).
+func (s *Store) ApplyFile(id, relPath string) error {
+	cleanRel, err := validateWorkspaceRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	m, err := s.LoadManifest(id)
+	if err != nil {
+		return err
+	}
+	entry, ok := m.Files[filepath.ToSlash(cleanRel)]
+	if !ok {
+		return fmt.Errorf("snapshot: path %s not found in snapshot %s", cleanRel, id)
+	}
+	dstFile := filepath.Join(s.WorkspaceRoot, filepath.FromSlash(cleanRel))
+	if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
+		return fmt.Errorf("snapshot: mkdir %s: %w", filepath.Dir(dstFile), err)
+	}
+	if err := os.RemoveAll(dstFile); err != nil {
+		return fmt.Errorf("snapshot: remove existing %s: %w", cleanRel, err)
+	}
+	if entry.Symlink != "" {
+		if err := os.Symlink(entry.Symlink, dstFile); err != nil {
+			return fmt.Errorf("snapshot: symlink %s: %w", cleanRel, err)
+		}
+		return nil
+	}
+	srcFile, err := s.ResolveFilePath(entry.SourceID, filepath.ToSlash(cleanRel))
+	if err != nil {
+		return err
+	}
+	if err := unix.Clonefile(srcFile, dstFile, unix.CLONE_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.EXDEV) {
+			return ErrCrossVolume
+		}
+		return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcFile, dstFile, err)
+	}
+	return nil
+}
+
+// RemoveWorkspaceFile removes a single relative path from WorkspaceRoot
+// (preserving .git and .rewit boundaries).
+func (s *Store) RemoveWorkspaceFile(relPath string) error {
+	cleanRel, err := validateWorkspaceRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	dstFile := filepath.Join(s.WorkspaceRoot, filepath.FromSlash(cleanRel))
+	if err := os.RemoveAll(dstFile); err != nil {
+		return fmt.Errorf("snapshot: remove %s: %w", cleanRel, err)
+	}
+	return nil
+}
+
+func validateWorkspaceRelPath(relPath string) (string, error) {
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(relPath))))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("snapshot: invalid relative path %q", relPath)
+	}
+	top := strings.SplitN(clean, "/", 2)[0]
+	if defaultIgnored[top] {
+		return "", fmt.Errorf("snapshot: refusing to modify protected path %q", relPath)
+	}
+	return clean, nil
+}
+
 // Fork clones snapshot id into a separate working directory dstDir on the same APFS volume.
 func (s *Store) Fork(id, dstDir string, opts Options) error {
 	snapPath, err := s.SnapshotPath(id)

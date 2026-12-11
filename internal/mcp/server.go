@@ -259,6 +259,61 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		}
 		return jsonResult(td)
 
+	case "rewit_apply":
+		snapStore, dagStore, err := openSnapAndDAG(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		targetRef := strArg(args, "target")
+		targetNode, err := resolveNodeRef(dagStore, targetRef)
+		if err != nil {
+			return errorResult(err)
+		}
+		var baseNode dag.StepNode
+		if bRef := strArg(args, "base"); bRef != "" {
+			baseNode, err = resolveNodeRef(dagStore, bRef)
+			if err != nil {
+				return errorResult(err)
+			}
+		} else {
+			baseNode = diff.FindBaseNode(dagStore, targetNode)
+		}
+		dryRun := boolArg(args, "dry_run")
+		noStep := boolArg(args, "no_step")
+		report, err := diff.ApplyNodes(diff.ApplyOptions{
+			BaseNode:   baseNode,
+			TargetNode: targetNode,
+			SnapStore:  snapStore,
+			Paths:      strSliceArg(args, "paths"),
+			DryRun:     dryRun,
+		})
+		if err != nil {
+			return errorResult(err)
+		}
+		out := map[string]any{"report": report}
+		if !dryRun && !noStep && len(report.Applied) > 0 {
+			snapInfo, err := snapStore.Create("", snapshot.Options{
+				ParentID: headSnapshotID(dagStore, ""),
+			})
+			if err != nil {
+				return errorResult(err)
+			}
+			note := strArg(args, "note")
+			if note == "" {
+				note = fmt.Sprintf("apply %s (%d files)", targetRef, len(report.Applied))
+			}
+			node, err := dagStore.AppendNode(dag.StepNode{
+				SnapshotID: snapInfo.ID,
+				GitRef:     snapInfo.GitRef,
+				Note:       note,
+			})
+			if err != nil {
+				return errorResult(err)
+			}
+			out["step"] = node
+		}
+		return jsonResult(out)
+
 	case "rewit_summarize":
 		snapStore, dagStore, err := openSnapAndDAG(ws)
 		if err != nil {
@@ -864,6 +919,23 @@ func toolDefinitions() []toolDef {
 					"target":    map[string]any{"type": "string"},
 					"format":    map[string]any{"type": "string", "enum": []string{"commit", "pr", "markdown", "json"}},
 					"title":     map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:        "rewit_apply",
+			Description: "Apply the net file diff from a target branch or step (relative to base/LCA) onto the active workspace.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"target"},
+				"properties": map[string]any{
+					"workspace": wsProp,
+					"target":    map[string]any{"type": "string"},
+					"base":      map[string]any{"type": "string"},
+					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"note":      map[string]any{"type": "string"},
+					"no_step":   map[string]any{"type": "boolean"},
+					"dry_run":   map[string]any{"type": "boolean"},
 				},
 			},
 		},

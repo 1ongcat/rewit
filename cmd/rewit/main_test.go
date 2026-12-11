@@ -715,3 +715,56 @@ func TestCLI_SummarizeWorkflow(t *testing.T) {
 		t.Fatalf("unexpected pr summary:\n%s", out.String())
 	}
 }
+
+func TestCLI_ApplyWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	baseFile := filepath.Join(ws, "base.txt")
+	if err := os.WriteFile(baseFile, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"step", "-C", ws, "-note", "base"}, &out, &errBuf); err != nil {
+		t.Fatalf("step base failed: %v", err)
+	}
+	baseID := strings.Split(strings.TrimSpace(out.String()), "\t")[0]
+
+	out.Reset()
+	if err := run([]string{"fork", "-C", ws, baseID, "exp"}, &out, &errBuf); err != nil {
+		t.Fatalf("fork exp failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "exp.txt"), []byte("from-exp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "exp work"}, &out, &errBuf); err != nil {
+		t.Fatalf("step exp failed: %v", err)
+	}
+
+	// Rewind back to base on main, add a main-only file, then apply exp.
+	out.Reset()
+	if err := run([]string{"rewind", "-C", ws, baseID}, &out, &errBuf); err != nil {
+		t.Fatalf("rewind failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.txt"), []byte("main"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"apply", "-C", ws, "-json", "exp"}, &out, &errBuf); err != nil {
+		t.Fatalf("apply exp failed: %v (%s)", err, errBuf.String())
+	}
+	var res applyResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode apply json: %v", err)
+	}
+	if len(res.Report.Applied) != 1 || res.Step == nil {
+		t.Fatalf("unexpected apply result: %+v", res)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "exp.txt")); err != nil || string(got) != "from-exp" {
+		t.Fatalf("expected exp.txt=from-exp, got %q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "main.txt")); err != nil || string(got) != "main" {
+		t.Fatalf("expected main.txt preserved, got %q (%v)", got, err)
+	}
+}
