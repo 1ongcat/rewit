@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 12 {
-		t.Fatalf("expected 12 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 13 {
+		t.Fatalf("expected 13 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -135,5 +135,48 @@ func TestServer_PinnedLessonsAndCheckpoint(t *testing.T) {
 	}
 	if lessonsResp.Result.IsError || !strings.Contains(lessonsResp.Result.Content[0].Text, "keep seatbelts optional") {
 		t.Fatalf("expected pinned lesson in markdown output, got: %+v", lessonsResp.Result)
+	}
+}
+
+func TestServer_Summarize(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "work.go")
+	if err := os.WriteFile(f, []byte("package main\nfunc One() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	var out bytes.Buffer
+	reqs1 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rewit_checkpoint","arguments":{"note":"post-commit"}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs1), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(f, []byte("package main\nfunc One() {}\nfunc Two() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	reqs2 := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rewit_step","arguments":{"note":"add Two"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rewit_summarize","arguments":{"format":"commit"}}}`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs2), &out); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d:\n%s", len(lines), out.String())
+	}
+	var sumResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &sumResp); err != nil {
+		t.Fatal(err)
+	}
+	if sumResp.Result.IsError || !strings.Contains(sumResp.Result.Content[0].Text, "[modified] work.go") {
+		t.Fatalf("unexpected summarize result: %+v", sumResp.Result)
 	}
 }

@@ -259,6 +259,66 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		}
 		return jsonResult(td)
 
+	case "rewit_summarize":
+		snapStore, dagStore, err := openSnapAndDAG(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		replayStore, err := replay.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		truthStore, err := truth.NewFileStore(ws)
+		if err != nil {
+			return errorResult(err)
+		}
+		var targetNode dag.StepNode
+		if tRef := strArg(args, "target"); tRef != "" {
+			targetNode, err = resolveNodeRef(dagStore, tRef)
+			if err != nil {
+				return errorResult(err)
+			}
+		} else {
+			var ok bool
+			targetNode, ok = dagStore.Head()
+			if !ok {
+				return errorResult(fmt.Errorf("no active head in %s", ws))
+			}
+		}
+		var baseNode dag.StepNode
+		if bRef := strArg(args, "base"); bRef != "" {
+			baseNode, err = resolveNodeRef(dagStore, bRef)
+			if err != nil {
+				return errorResult(err)
+			}
+		} else if cpID := dagStore.LatestCheckpointID(); cpID != "" && cpID != targetNode.ID {
+			if n, err := dagStore.Get(cpID); err == nil {
+				baseNode = n
+			}
+		} else if ancestors, err := dagStore.Ancestors(targetNode.ID); err == nil && len(ancestors) > 1 {
+			baseNode = ancestors[0]
+		}
+		summary, err := handoff.BuildSummary(ctx, handoff.SummarizeOptions{
+			BaseNode:    baseNode,
+			TargetNode:  targetNode,
+			DAGStore:    dagStore,
+			SnapStore:   snapStore,
+			ReplayStore: replayStore,
+			TruthStore:  truthStore,
+			Title:       strArg(args, "title"),
+		})
+		if err != nil {
+			return errorResult(err)
+		}
+		switch strings.ToLower(strArg(args, "format")) {
+		case "json":
+			return jsonResult(summary)
+		case "pr", "markdown", "md":
+			return textResult(handoff.RenderPRMarkdown(summary))
+		default:
+			return textResult(handoff.RenderCommitMessage(summary))
+		}
+
 	case "rewit_handoff":
 		snapStore, dagStore, err := openSnapAndDAG(ws)
 		if err != nil {
@@ -790,6 +850,20 @@ func toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"workspace": wsProp,
 					"format":    map[string]any{"type": "string", "enum": []string{"markdown", "json"}},
+				},
+			},
+		},
+		{
+			Name:        "rewit_summarize",
+			Description: "Distill intra-commit micro-history (since latest checkpoint) into a commit message, PR markdown, or JSON summary.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": wsProp,
+					"base":      map[string]any{"type": "string"},
+					"target":    map[string]any{"type": "string"},
+					"format":    map[string]any{"type": "string", "enum": []string{"commit", "pr", "markdown", "json"}},
+					"title":     map[string]any{"type": "string"},
 				},
 			},
 		},

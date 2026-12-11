@@ -678,3 +678,40 @@ func TestCLI_PinnedLessonsAndCheckpoint(t *testing.T) {
 		t.Fatalf("expected lessons.md removed after unpin, got: %v", err)
 	}
 }
+
+func TestCLI_SummarizeWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(f, []byte("package main\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"checkpoint", "-C", ws, "-note", "post-commit"}, &out, &errBuf); err != nil {
+		t.Fatalf("checkpoint failed: %v", err)
+	}
+
+	if err := os.WriteFile(f, []byte("package main\nfunc A() {}\nfunc B() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"step", "-C", ws, "-note", "add B"}, &out, &errBuf); err != nil {
+		t.Fatalf("step failed: %v", err)
+	}
+
+	out.Reset()
+	if err := run([]string{"summarize", "-C", ws, "-format", "commit"}, &out, &errBuf); err != nil {
+		t.Fatalf("summarize commit failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "[modified] main.go") || !strings.Contains(out.String(), "added B") {
+		t.Fatalf("unexpected commit summary:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"summarize", "-C", ws, "-format", "pr", "-title", "feat: add B"}, &out, &errBuf); err != nil {
+		t.Fatalf("summarize pr failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "## feat: add B") || !strings.Contains(out.String(), "`main.go` (modified)") {
+		t.Fatalf("unexpected pr summary:\n%s", out.String())
+	}
+}

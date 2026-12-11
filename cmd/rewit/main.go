@@ -61,6 +61,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		return runTree(args[1:], stdout, stderr)
 	case "handoff":
 		return runHandoff(args[1:], stdout, stderr)
+	case "summarize":
+		return runSummarize(args[1:], stdout, stderr)
 	case "checkpoint":
 		return runCheckpoint(args[1:], stdout, stderr)
 	case "try":
@@ -1125,6 +1127,115 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("rewit handoff: write %s: %w", *outFile, err)
 		}
 		fmt.Fprintf(stdout, "wrote handoff (%s) to %s\n", outFormat, *outFile)
+		return nil
+	}
+	fmt.Fprint(stdout, rendered)
+	return nil
+}
+
+func runSummarize(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("summarize", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ws := fs.String("C", ".", "workspace directory")
+	baseRef := fs.String("base", "", "base step ID or branch (defaults to latest checkpoint or root)")
+	targetRef := fs.String("target", "", "target step ID or branch (defaults to active HEAD)")
+	title := fs.String("title", "", "optional commit subject line override")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
+	format := fs.String("format", "commit", "output format: commit | pr | markdown | json")
+	jsonOut := fs.Bool("json", false, "output JSON (shorthand for -format json)")
+	outFile := fs.String("o", "", "optional output file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dagStore, err := dag.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	snapStore, err := snapshot.NewStore(*ws)
+	if err != nil {
+		return err
+	}
+	replayStore, err := replay.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+	truthStore, err := truth.NewFileStore(*ws)
+	if err != nil {
+		return err
+	}
+
+	var targetNode dag.StepNode
+	if *targetRef != "" {
+		n, err := resolveNodeRef(dagStore, *targetRef)
+		if err != nil {
+			return err
+		}
+		targetNode = n
+	} else {
+		head, ok := dagStore.Head()
+		if !ok {
+			return fmt.Errorf("rewit summarize: no steps recorded yet")
+		}
+		targetNode = head
+	}
+
+	var baseNode dag.StepNode
+	if *baseRef != "" {
+		n, err := resolveNodeRef(dagStore, *baseRef)
+		if err != nil {
+			return err
+		}
+		baseNode = n
+	} else if cpID := dagStore.LatestCheckpointID(); cpID != "" && cpID != targetNode.ID {
+		if n, err := dagStore.Get(cpID); err == nil {
+			baseNode = n
+		}
+	} else if ancestors, err := dagStore.Ancestors(targetNode.ID); err == nil && len(ancestors) > 1 {
+		baseNode = ancestors[0]
+	}
+
+	summary, err := handoff.BuildSummary(context.Background(), handoff.SummarizeOptions{
+		BaseNode:       baseNode,
+		TargetNode:     targetNode,
+		DAGStore:       dagStore,
+		SnapStore:      snapStore,
+		ReplayStore:    replayStore,
+		TruthStore:     truthStore,
+		Ignore:         parseOptions(*ignoreFlag).Ignore,
+		WithStructural: *structural,
+		Title:          *title,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		*format = "json"
+	}
+
+	var rendered string
+	switch strings.ToLower(*format) {
+	case "json":
+		data, err := json.MarshalIndent(summary, "", "  ")
+		if err != nil {
+			return err
+		}
+		rendered = string(data) + "\n"
+	case "pr", "markdown", "md":
+		rendered = handoff.RenderPRMarkdown(summary)
+	case "commit":
+		rendered = handoff.RenderCommitMessage(summary)
+	default:
+		return fmt.Errorf("rewit summarize: unknown format %q", *format)
+	}
+
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, []byte(rendered), 0o644); err != nil {
+			return fmt.Errorf("rewit summarize: write %s: %w", *outFile, err)
+		}
+		fmt.Fprintf(stdout, "wrote %s summary to %s\n", *format, *outFile)
 		return nil
 	}
 	fmt.Fprint(stdout, rendered)

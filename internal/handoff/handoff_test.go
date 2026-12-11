@@ -138,3 +138,81 @@ func Stop() {}
 		t.Fatalf("unexpected markdown:\n%s", md)
 	}
 }
+
+func TestBuildSummary_CommitAndPRMarkdown(t *testing.T) {
+	ws := t.TempDir()
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayStore, err := replay.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	truthStore, err := truth.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appFile := filepath.Join(ws, "app.go")
+	if err := os.WriteFile(appFile, []byte("package main\nfunc Run() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := snapStore.Create("", snapshot.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpNode, err := dagStore.AppendNode(dag.StepNode{SnapshotID: snap1.ID, Note: "post-commit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(appFile, []byte("package main\nfunc Run() { println(1) }\nfunc Helper() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := snapStore.Create("", snapshot.Options{ParentID: snap1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step2, err := dagStore.AppendNode(dag.StepNode{SnapshotID: snap2.ID, Note: "add helper"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replayStore.Record(replay.ToolIO{
+		StepID:   step2.ID,
+		ToolName: "just check",
+		Input:    "just check",
+		ExitCode: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := BuildSummary(context.Background(), SummarizeOptions{
+		BaseNode:    cpNode,
+		TargetNode:  step2,
+		DAGStore:    dagStore,
+		SnapStore:   snapStore,
+		ReplayStore: replayStore,
+		TruthStore:  truthStore,
+	})
+	if err != nil {
+		t.Fatalf("BuildSummary failed: %v", err)
+	}
+	if sum.StepsCount != 1 || len(sum.PassedTools) != 1 {
+		t.Fatalf("unexpected summary counts: %+v", sum)
+	}
+
+	commitMsg := RenderCommitMessage(sum)
+	if !strings.Contains(commitMsg, "modified app.go") || !strings.Contains(commitMsg, "PASS: just check") {
+		t.Fatalf("unexpected commit message:\n%s", commitMsg)
+	}
+
+	prMD := RenderPRMarkdown(sum)
+	if !strings.Contains(prMD, "### Verification") || !strings.Contains(prMD, "`Helper` added") {
+		t.Fatalf("unexpected PR markdown:\n%s", prMD)
+	}
+}
