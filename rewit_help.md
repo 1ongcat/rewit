@@ -60,6 +60,10 @@ command -v rewit
 - **`PostToolUse`**：每次 `edit_file`、`write_file` 或 `run_command` 完成後自動補上一筆因果節點與零拷貝快照。
 - 若目標專案不在 APFS 或未安裝 `rewit`/`jaq`，hook 會安全略過（exit `0`），不阻塞 Agent 執行。
 
+### Git Hooks（兩個 Commit 之間的生命週期）
+- **`prepare-commit-msg`**（[hooks/prepare-commit-msg.sh](hooks/prepare-commit-msg.sh)）：互動式 `git commit` 時，自動以 `rewit summarize -format commit` 預填微歷史摘要草稿。
+- **`post-commit`**（[hooks/post-commit.sh](hooks/post-commit.sh)）：每次 `git commit` 後自動執行 `rewit checkpoint -note "post-commit"` 重釘基準線、清理 commit 前快照並同步 `.rewit/lessons.md`。
+
 ---
 
 ## 3. 常用 CLI 指令速查
@@ -69,22 +73,38 @@ command -v rewit
 ### 時間線與快照（M1 + M2）
 
 ```sh
-# 捕捉目前工作區快照並寫入一條因果節點
+# 捕捉目前工作區快照並寫入一條因果節點（可加 -green 標記為通過驗證的安全點）
 rewit step -C /path/to/ws -conv <conversation_id> -session <session_id> -note "before refactor"
+rewit step -C /path/to/ws -green -note "tests green"
 
-# 檢視目前活躍分支（或加上 -all 檢視所有分支與節點）
+# 檢視目前 commit 週期內的時間線狀態（分支、步數、last_green、快照與 pinned 教訓數）
+rewit status -C /path/to/ws
+
+# 檢視目前活躍分支自最新 checkpoint 起的步驟（加上 -all 檢視全量歷史）
 rewit log -C /path/to/ws
 rewit log -C /path/to/ws -all
 
-# 輸出因果時間線樹狀圖（預設純 7-bit ASCII，步驟間自動留空行；可選 mermaid 匯出）
+# 輸出因果時間線樹狀圖（預設從最新 checkpoint 起算、純 7-bit ASCII；-all 看全量）
 rewit tree -C /path/to/ws
 rewit tree -C /path/to/ws -format mermaid -o timeline.mmd
 
-# 時光倒流：將工作區檔案還原至指定 step（保留 .git 與 .rewit）
+# 時光倒流：還原至指定 step，或一鍵退回最近一個綠燈安全點（保留 .git 與 .rewit）
 rewit rewind -C /path/to/ws <step_id>
+rewit rewind -C /path/to/ws -last-green
 
 # 從指定歷史節點開出平行分支（加上 -dir 可同時建立獨立 APFS 工作區複本）
 rewit fork -C /path/to/ws -dir /path/to/alt-ws <from_step_id> alt
+
+# 將實驗分支（相對於 LCA / checkpoint）的淨差異套用回目前工作區（可選 -path 篩選與 -dry-run）
+rewit apply -C /path/to/ws alt
+rewit apply -C /path/to/ws -path pkg/foo.go,internal/ -dry-run alt
+
+# 將兩個 commit 之間的微歷史提煉為 commit message / PR Markdown / JSON 摘要
+rewit summarize -C /path/to/ws -format commit
+rewit summarize -C /path/to/ws -format pr -title "feat: ..."
+
+# 重設 commit baseline 並清理過渡快照（同時同步 .rewit/lessons.md）
+rewit checkpoint -C /path/to/ws -note "post-commit"
 ```
 
 ### Tool I/O 錄影與存根重播（M3）
@@ -113,14 +133,20 @@ rewit diff -C /path/to/ws -structural -json <left_step_or_branch> <right_step_or
 ### 記憶失效標記與快照 GC（M5）
 
 ```sh
-# 綁定一條記憶／斷言至特定步驟
+# 綁定一條記憶／斷言至特定步驟（加上 -pin 可跨 commit 保留為永久教訓）
 rewit truth add -C /path/to/ws -step <step_id> -summary "API auth passes integration test"
+rewit truth add -C /path/to/ws -pin -tags macos,apfs -summary "clonefile requires same APFS volume"
+
+# 釘選／解除釘選既有斷言，或匯出所有有效教訓（同步至 .rewit/lessons.md）
+rewit truth pin -C /path/to/ws <claim_id>
+rewit truth unpin -C /path/to/ws <claim_id>
+rewit truth lessons -C /path/to/ws
 
 # 沿目前主線因果鏈自動更新 active / stale / superseded 狀態
 rewit truth reconcile -C /path/to/ws
 
-# 檢視斷言清單（可加 -status active|stale|superseded）
-rewit truth list -C /path/to/ws
+# 檢視斷言清單（可加 -status active|stale|superseded 或 -pinned）
+rewit truth list -C /path/to/ws -pinned
 
 # 預覽或清理已不可達的快照（可選 -archive-dir 在刪除前先封存為 .aar）
 rewit truth gc -C /path/to/ws -active-only -dry-run
@@ -133,6 +159,13 @@ rewit truth gc -C /path/to/ws -active-only -archive-dir /path/to/archives
 rewit snapshot list -C /path/to/ws
 rewit snapshot compress -C /path/to/ws <snapshot_id>          # 轉為 APFS 透明壓縮 (UF_COMPRESSED)
 rewit snapshot archive -C /path/to/ws <snapshot_id> out.aar   # 封存為 Apple Archive (LZFSE)
+```
+
+### MCP Server（Agent 直接整合）
+
+```sh
+# 啟動 stdio MCP server（提供 15 個工具：step/rewind/fork/diff/handoff/summarize/apply/status/try/truth_*/tree/checkpoint）
+rewit mcp -C /path/to/ws
 ```
 
 ---
