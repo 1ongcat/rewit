@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -24,6 +25,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
+	return runWithStdin(args, os.Stdin, stdout, stderr)
+}
+
+func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printRootUsage(stdout)
 		return nil
@@ -48,11 +53,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runTruth(args[1:], stdout, stderr)
 	case "tree":
 		return runTree(args[1:], stdout, stderr)
+	case "hook":
+		return runHook(args[1:], stdin, stdout, stderr)
 	case "-h", "--help", "help":
 		printRootUsage(stdout)
 		return nil
 	default:
-		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree)", args[0])
+		return fmt.Errorf("rewit: unknown subcommand %q (available: snapshot, step, rewind, fork, log, replay, diff, truth, tree, hook)", args[0])
 	}
 }
 
@@ -69,6 +76,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  diff        compare parallel branches or step snapshots")
 	fmt.Fprintln(w, "  truth       manage epistemic claims and run snapshot GC")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
+	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
 }
 
 func runSnapshot(args []string, stdout, stderr io.Writer) error {
@@ -373,6 +381,10 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 	ws := fs.String("C", ".", "workspace directory")
 	stepID := fs.String("step", "", "step ID")
 	toolName := fs.String("tool", "shell", "tool name")
+	inputFlag := fs.String("input", "", "recorded tool input (passive record mode)")
+	outputFlag := fs.String("output", "", "recorded tool output (passive record mode)")
+	exitFlag := fs.Int("exit", 0, "recorded exit code (passive record mode)")
+	passive := fs.Bool("passive", false, "record provided -input/-output without executing a command")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -386,8 +398,21 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 
 	switch sub {
 	case "record", "stub":
+		if sub == "record" && len(rest) == 0 && (*passive || *inputFlag != "" || *outputFlag != "") {
+			rec, recErr := store.Record(replay.ToolIO{
+				StepID:   *stepID,
+				ToolName: *toolName,
+				Input:    *inputFlag,
+				Output:   *outputFlag,
+				ExitCode: *exitFlag,
+			})
+			if recErr != nil {
+				return recErr
+			}
+			return printReplayRecord(stdout, rec, *jsonOut)
+		}
 		if len(rest) == 0 {
-			return fmt.Errorf("usage: rewit replay %s [-C dir] [-step id] [-tool name] -- <command...>", sub)
+			return fmt.Errorf("usage: rewit replay %s [-C dir] [-step id] [-tool name] [-input s -output s -exit 0] -- <command...>", sub)
 		}
 		mode := replay.ModeRecord
 		if sub == "stub" {
@@ -396,15 +421,8 @@ func runReplay(args []string, stdout, stderr io.Writer) error {
 		runner := replay.NewRunner(store, mode, replay.ExecCommand(*ws))
 		rec, execErr := runner.Run(context.Background(), *stepID, *toolName, strings.Join(rest, " "), nil)
 		if rec.ID != "" {
-			if *jsonOut {
-				if err := json.NewEncoder(stdout).Encode(rec); err != nil {
-					return err
-				}
-			} else {
-				fmt.Fprintf(stdout, "%s\tstubbed=%v\texit=%d\t%s", rec.ID, rec.Stubbed, rec.ExitCode, rec.Output)
-				if !strings.HasSuffix(rec.Output, "\n") {
-					fmt.Fprintln(stdout)
-				}
+			if err := printReplayRecord(stdout, rec, *jsonOut); err != nil {
+				return err
 			}
 		}
 		return execErr
@@ -647,4 +665,231 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprint(stdout, rendered)
 	return nil
+}
+
+func printReplayRecord(stdout io.Writer, rec replay.ToolIO, jsonOut bool) error {
+	if jsonOut {
+		return json.NewEncoder(stdout).Encode(rec)
+	}
+	fmt.Fprintf(stdout, "%s\tstubbed=%v\texit=%d\t%s", rec.ID, rec.Stubbed, rec.ExitCode, rec.Output)
+	if !strings.HasSuffix(rec.Output, "\n") {
+		fmt.Fprintln(stdout)
+	}
+	return nil
+}
+
+type hookToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	Arguments json.RawMessage `json:"arguments"`
+	Args      json.RawMessage `json:"args"`
+	Output    json.RawMessage `json:"output"`
+	Result    json.RawMessage `json:"result"`
+	Response  json.RawMessage `json:"response"`
+	ExitCode  *int            `json:"exitCode"`
+	ExitSnake *int            `json:"exit_code"`
+	IsError   bool            `json:"isError"`
+	IsErrSnk  bool            `json:"is_error"`
+}
+
+type hookPayload struct {
+	CWD            string          `json:"cwd"`
+	WorkspacePaths []string        `json:"workspacePaths"`
+	WorkspaceSnk   []string        `json:"workspace_paths"`
+	ConversationID string          `json:"conversationId"`
+	ConversationSn string          `json:"conversation_id"`
+	SessionID      string          `json:"sessionId"`
+	SessionSnk     string          `json:"session_id"`
+	HookEventName  string          `json:"hookEventName"`
+	HookEventSnk   string          `json:"hook_event_name"`
+	Event          string          `json:"event"`
+	ToolCall       *hookToolCall   `json:"toolCall"`
+	ToolCallSnk    *hookToolCall   `json:"tool_call"`
+	ToolName       string          `json:"toolName"`
+	ToolNameSnk    string          `json:"tool_name"`
+	ToolUseID      string          `json:"toolUseId"`
+	ToolUseIDSnk   string          `json:"tool_use_id"`
+	ToolInput      json.RawMessage `json:"toolInput"`
+	ToolInputSnk   json.RawMessage `json:"tool_input"`
+	ToolOutput     json.RawMessage `json:"toolOutput"`
+	ToolOutputSnk  json.RawMessage `json:"tool_output"`
+	ToolResp       json.RawMessage `json:"toolResponse"`
+	ToolRespSnk    json.RawMessage `json:"tool_response"`
+}
+
+type hookResult struct {
+	Step   dag.StepNode   `json:"step"`
+	ToolIO *replay.ToolIO `json:"tool_io,omitempty"`
+}
+
+func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	wsFlag := fs.String("C", "", "workspace directory override (defaults to payload cwd/workspacePaths)")
+	branch := fs.String("branch", "", "branch name (defaults to active branch)")
+	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	quiet := fs.Bool("quiet", false, "suppress stdout output")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	raw, err := io.ReadAll(stdin)
+	if err != nil {
+		return fmt.Errorf("rewit hook: read stdin: %w", err)
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+
+	var p hookPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return fmt.Errorf("rewit hook: parse payload: %w", err)
+	}
+
+	ws := *wsFlag
+	if ws == "" {
+		ws = firstNonEmpty(p.CWD, firstElem(p.WorkspacePaths), firstElem(p.WorkspaceSnk))
+		if ws == "" {
+			return nil
+		}
+		info, statErr := os.Stat(ws)
+		if statErr != nil || !info.IsDir() {
+			return nil
+		}
+	}
+
+	convID := firstNonEmpty(p.ConversationID, p.ConversationSn)
+	sessionID := firstNonEmpty(p.SessionID, p.SessionSnk)
+	eventName := firstNonEmpty(p.HookEventName, p.HookEventSnk, p.Event, "hook")
+
+	tc := p.ToolCall
+	if tc == nil {
+		tc = p.ToolCallSnk
+	}
+	var toolID, toolName, toolInput, toolOutput string
+	var exitCode int
+	if tc != nil {
+		toolID = tc.ID
+		toolName = tc.Name
+		toolInput = firstRawString(tc.Input, tc.Arguments, tc.Args)
+		toolOutput = firstRawString(tc.Output, tc.Result, tc.Response)
+		if tc.ExitCode != nil {
+			exitCode = *tc.ExitCode
+		} else if tc.ExitSnake != nil {
+			exitCode = *tc.ExitSnake
+		} else if tc.IsError || tc.IsErrSnk {
+			exitCode = 1
+		}
+	}
+	if toolName == "" {
+		toolName = firstNonEmpty(p.ToolName, p.ToolNameSnk)
+	}
+	if toolID == "" {
+		toolID = firstNonEmpty(p.ToolUseID, p.ToolUseIDSnk)
+	}
+	if toolInput == "" {
+		toolInput = firstRawString(p.ToolInput, p.ToolInputSnk)
+	}
+	if toolOutput == "" {
+		toolOutput = firstRawString(p.ToolOutput, p.ToolOutputSnk, p.ToolResp, p.ToolRespSnk)
+	}
+
+	note := eventName
+	if toolName != "" {
+		note = eventName + ":" + toolName
+	}
+
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		return err
+	}
+	dagStore, err := dag.NewFileStore(ws)
+	if err != nil {
+		return err
+	}
+	snapInfo, err := snapStore.Create("", parseOptions(*ignoreFlag))
+	if err != nil {
+		return err
+	}
+	node, err := dagStore.AppendNode(dag.StepNode{
+		Branch:         *branch,
+		SnapshotID:     snapInfo.ID,
+		ConversationID: convID,
+		SessionID:      sessionID,
+		TraceID:        toolID,
+		Note:           note,
+	})
+	if err != nil {
+		return err
+	}
+
+	var recorded *replay.ToolIO
+	if toolName != "" {
+		replayStore, err := replay.NewFileStore(ws)
+		if err != nil {
+			return err
+		}
+		rec, err := replayStore.Record(replay.ToolIO{
+			StepID:   node.ID,
+			ToolName: toolName,
+			Input:    toolInput,
+			Output:   toolOutput,
+			ExitCode: exitCode,
+		})
+		if err != nil {
+			return err
+		}
+		recorded = &rec
+	}
+
+	if *quiet {
+		return nil
+	}
+	if *jsonOut {
+		return json.NewEncoder(stdout).Encode(hookResult{Step: node, ToolIO: recorded})
+	}
+	if recorded != nil {
+		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\ttool_io=%s\n", node.ID, node.Branch, node.SnapshotID, recorded.ID)
+	} else {
+		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\n", node.ID, node.Branch, node.SnapshotID)
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstElem(vals []string) string {
+	if len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+func firstRawString(vals ...json.RawMessage) string {
+	for _, raw := range vals {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmed); err == nil {
+			return compact.String()
+		}
+		return string(trimmed)
+	}
+	return ""
 }

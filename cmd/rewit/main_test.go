@@ -356,3 +356,111 @@ func TestCLI_TreeWorkflow(t *testing.T) {
 		t.Fatalf("unexpected mermaid file:\n%s", data)
 	}
 }
+
+func TestCLI_ReplayPassiveRecord(t *testing.T) {
+	ws := t.TempDir()
+	var out, errBuf bytes.Buffer
+
+	if err := run([]string{
+		"replay", "record", "-C", ws,
+		"-step", "step-1",
+		"-tool", "edit_file",
+		"-input", `{"path":"a.go"}`,
+		"-output", "ok",
+		"-exit", "0",
+		"-json",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("passive replay record failed: %v (%s)", err, errBuf.String())
+	}
+
+	var rec replay.ToolIO
+	if err := json.Unmarshal(out.Bytes(), &rec); err != nil {
+		t.Fatalf("decode tool_io json: %v", err)
+	}
+	if rec.StepID != "step-1" || rec.ToolName != "edit_file" || rec.Output != "ok" {
+		t.Fatalf("unexpected recorded tool_io: %+v", rec)
+	}
+
+	store, err := replay.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := store.ListByStep("step-1")
+	if len(list) != 1 || list[0].ID != rec.ID {
+		t.Fatalf("expected persisted tool_io for step-1, got %+v", list)
+	}
+}
+
+func TestCLI_HookWorkflow(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+
+	// Empty stdin should be a clean no-op.
+	if err := runWithStdin([]string{"hook"}, strings.NewReader("   \n"), &out, &errBuf); err != nil {
+		t.Fatalf("empty hook stdin failed: %v", err)
+	}
+
+	// SessionStart without toolCall -> records step only.
+	sessionPayload, _ := json.Marshal(map[string]any{
+		"cwd":            ws,
+		"conversationId": "conv-1",
+		"sessionId":      "sess-1",
+		"hookEventName":  "SessionStart",
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(sessionPayload), &out, &errBuf); err != nil {
+		t.Fatalf("SessionStart hook failed: %v (%s)", err, errBuf.String())
+	}
+	var res1 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res1); err != nil {
+		t.Fatalf("decode hookResult 1: %v", err)
+	}
+	if res1.Step.Note != "SessionStart" || res1.Step.ConversationID != "conv-1" || res1.Step.SessionID != "sess-1" {
+		t.Fatalf("unexpected step 1: %+v", res1.Step)
+	}
+	if res1.ToolIO != nil {
+		t.Fatalf("expected nil ToolIO on SessionStart, got %+v", res1.ToolIO)
+	}
+
+	// PostToolUse with toolCall -> records step + tool_io linked to step ID.
+	out.Reset()
+	toolPayload, _ := json.Marshal(map[string]any{
+		"workspacePaths": []string{ws},
+		"conversationId": "conv-1",
+		"sessionId":      "sess-1",
+		"hookEventName":  "PostToolUse",
+		"toolCall": map[string]any{
+			"id":       "tc-42",
+			"name":     "run_command",
+			"input":    map[string]any{"CommandLine": "go test ./..."},
+			"output":   "PASS",
+			"exitCode": 0,
+		},
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(toolPayload), &out, &errBuf); err != nil {
+		t.Fatalf("PostToolUse hook failed: %v (%s)", err, errBuf.String())
+	}
+	var res2 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res2); err != nil {
+		t.Fatalf("decode hookResult 2: %v", err)
+	}
+	if res2.Step.Note != "PostToolUse:run_command" || res2.Step.TraceID != "tc-42" {
+		t.Fatalf("unexpected step 2: %+v", res2.Step)
+	}
+	if res2.ToolIO == nil || res2.ToolIO.StepID != res2.Step.ID || res2.ToolIO.ToolName != "run_command" || res2.ToolIO.Output != "PASS" {
+		t.Fatalf("unexpected tool_io 2: %+v", res2.ToolIO)
+	}
+
+	// Verify stub replay can match the recorded tool_io from the hook.
+	replayStore, err := replay.NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := replayStore.ListByStep(res2.Step.ID)
+	if len(entries) != 1 || entries[0].Input != `{"CommandLine":"go test ./..."}` {
+		t.Fatalf("unexpected stored entries for %s: %+v", res2.Step.ID, entries)
+	}
+}
