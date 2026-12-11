@@ -225,15 +225,7 @@ func CompareNodes(
 	}
 
 	if snapStore != nil && leftNode.SnapshotID != "" && rightNode.SnapshotID != "" {
-		leftPath, err := snapStore.SnapshotPath(leftNode.SnapshotID)
-		if err != nil {
-			return TimelineDiff{}, err
-		}
-		rightPath, err := snapStore.SnapshotPath(rightNode.SnapshotID)
-		if err != nil {
-			return TimelineDiff{}, err
-		}
-		files, err := CompareSnapshots(leftPath, rightPath, opts)
+		files, err := compareSnapshotStore(snapStore, leftNode.SnapshotID, rightNode.SnapshotID, opts)
 		if err != nil {
 			return TimelineDiff{}, err
 		}
@@ -340,4 +332,91 @@ func runDifft(difftPath, leftFile, rightFile string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func compareSnapshotStore(snapStore *snapshot.Store, leftID, rightID string, opts CompareOptions) ([]FileDelta, error) {
+	leftM, err := snapStore.LoadManifest(leftID)
+	if err != nil {
+		return nil, fmt.Errorf("diff: load left manifest: %w", err)
+	}
+	rightM, err := snapStore.LoadManifest(rightID)
+	if err != nil {
+		return nil, fmt.Errorf("diff: load right manifest: %w", err)
+	}
+
+	seen := make(map[string]bool, len(leftM.Files)+len(rightM.Files))
+	paths := make([]string, 0, len(leftM.Files)+len(rightM.Files))
+	for p := range leftM.Files {
+		if opts.Ignore[topPathComponent(p)] {
+			continue
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for p := range rightM.Files {
+		if opts.Ignore[topPathComponent(p)] || seen[p] {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	var difftPath string
+	if opts.WithStructural {
+		difftPath, _ = exec.LookPath("difft")
+	}
+
+	var deltas []FileDelta
+	for _, rel := range paths {
+		l, lOK := leftM.Files[rel]
+		r, rOK := rightM.Files[rel]
+		switch {
+		case !lOK && rOK:
+			deltas = append(deltas, FileDelta{
+				Path:      rel,
+				Status:    string(StatusAdded),
+				RightHash: manifestEntryHash(r),
+				SizeDelta: r.Size,
+			})
+		case lOK && !rOK:
+			deltas = append(deltas, FileDelta{
+				Path:      rel,
+				Status:    string(StatusDeleted),
+				LeftHash:  manifestEntryHash(l),
+				SizeDelta: -l.Size,
+			})
+		case l.SourceID != r.SourceID && manifestEntryHash(l) != manifestEntryHash(r):
+			d := FileDelta{
+				Path:      rel,
+				Status:    string(StatusModified),
+				LeftHash:  manifestEntryHash(l),
+				RightHash: manifestEntryHash(r),
+				SizeDelta: r.Size - l.Size,
+			}
+			if difftPath != "" && l.Symlink == "" && r.Symlink == "" {
+				leftFile, lErr := snapStore.ResolveFilePath(l.SourceID, rel)
+				rightFile, rErr := snapStore.ResolveFilePath(r.SourceID, rel)
+				if lErr == nil && rErr == nil {
+					d.Structural = runDifft(difftPath, leftFile, rightFile)
+				}
+			}
+			deltas = append(deltas, d)
+		}
+	}
+	return deltas, nil
+}
+
+func manifestEntryHash(e snapshot.FileEntry) string {
+	if e.Symlink != "" {
+		return "symlink:" + e.Symlink
+	}
+	return e.SHA256
+}
+
+func topPathComponent(relSlash string) string {
+	idx := strings.IndexByte(relSlash, '/')
+	if idx == -1 {
+		return relSlash
+	}
+	return relSlash[:idx]
 }

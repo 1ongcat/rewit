@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -345,5 +347,130 @@ func TestStore_CompressAndArchive(t *testing.T) {
 	}
 	if st.Size() == 0 {
 		t.Fatalf("expected non-empty .aar archive")
+	}
+}
+
+func TestStore_DeltaSnapshotsAndPromoteOnDelete(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "unchanged.txt"), []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "edit.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := store.Create("s1", Options{})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	if s1.ChangedCount != 2 {
+		t.Fatalf("s1.ChangedCount = %d, want 2", s1.ChangedCount)
+	}
+
+	// Modify edit.txt and add added.txt; leave unchanged.txt untouched.
+	if err := os.WriteFile(filepath.Join(ws, "edit.txt"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "added.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := store.Create("s2", Options{ParentID: "s1"})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	if s2.ParentID != "s1" || s2.ChangedCount != 2 || s2.DeletedCount != 0 {
+		t.Fatalf("unexpected s2 info: %+v", s2)
+	}
+	// Verify unchanged.txt was NOT copied into s2/files/.
+	if _, err := os.Stat(filepath.Join(s2.Path, "files", "unchanged.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unchanged.txt to not be stored in s2/files, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s2.Path, "files", "edit.txt")); err != nil {
+		t.Fatalf("expected edit.txt in s2/files: %v", err)
+	}
+
+	// Delete edit.txt -> s3 should record 1 deletion and 0 file clones.
+	if err := os.Remove(filepath.Join(ws, "edit.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := store.Create("s3", Options{ParentID: "s2"})
+	if err != nil {
+		t.Fatalf("create s3: %v", err)
+	}
+	if s3.ChangedCount != 0 || s3.DeletedCount != 1 {
+		t.Fatalf("unexpected s3 info: %+v", s3)
+	}
+
+	// Restore s2 and verify unchanged.txt + edit.txt(v2) + added.txt are all restored.
+	if err := store.Restore("s2", Options{}); err != nil {
+		t.Fatalf("restore s2: %v", err)
+	}
+	for name, want := range map[string]string{
+		"unchanged.txt": "keep-me",
+		"edit.txt":      "v2",
+		"added.txt":     "new",
+	} {
+		got, err := os.ReadFile(filepath.Join(ws, name))
+		if err != nil {
+			t.Fatalf("read %s after restore: %v", name, err)
+		}
+		if string(got) != want {
+			t.Fatalf("%s = %q, want %q", name, got, want)
+		}
+	}
+
+	// Deleting s1 must promote unchanged.txt to s2 so s2 remains self-contained.
+	if err := store.Delete("s1"); err != nil {
+		t.Fatalf("delete s1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s2.Path, "files", "unchanged.txt")); err != nil {
+		t.Fatalf("expected unchanged.txt to be promoted into s2/files: %v", err)
+	}
+	if err := os.Remove(filepath.Join(ws, "unchanged.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Restore("s2", Options{}); err != nil {
+		t.Fatalf("restore s2 after deleting s1: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(ws, "unchanged.txt"))
+	if err != nil || string(got) != "keep-me" {
+		t.Fatalf("expected unchanged.txt=keep-me after restore, got %q (err=%v)", got, err)
+	}
+}
+
+func TestStore_DetectGitRef(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "feat/delta")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "init")
+
+	store, err := NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := store.Create("g1", Options{})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if !strings.HasPrefix(info.GitRef, "feat/delta@") || len(info.GitRef) <= len("feat/delta@") {
+		t.Fatalf("expected GitRef feat/delta@<hash>, got %q", info.GitRef)
 	}
 }

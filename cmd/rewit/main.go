@@ -90,6 +90,7 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
+	parentFlag := fs.String("parent", "", "parent snapshot ID for incremental delta snapshot")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -101,6 +102,7 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	opts := parseOptions(*ignoreFlag)
+	opts.ParentID = *parentFlag
 	rest := fs.Args()
 
 	switch sub {
@@ -135,7 +137,11 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 			return json.NewEncoder(stdout).Encode(infos)
 		}
 		for _, info := range infos {
-			fmt.Fprintf(stdout, "%s\t%s\t%s\n", info.ID, info.CreatedAt.Format("2006-01-02T15:04:05Z07:00"), info.Path)
+			if info.GitRef != "" {
+				fmt.Fprintf(stdout, "%s\t%s\tgit=%s\t%s\n", info.ID, info.CreatedAt.Format("2006-01-02T15:04:05Z07:00"), info.GitRef, info.Path)
+			} else {
+				fmt.Fprintf(stdout, "%s\t%s\t%s\n", info.ID, info.CreatedAt.Format("2006-01-02T15:04:05Z07:00"), info.Path)
+			}
 		}
 		return nil
 
@@ -237,13 +243,16 @@ func runStep(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	snapInfo, err := snapStore.Create("", parseOptions(*ignoreFlag))
+	snapOpts := parseOptions(*ignoreFlag)
+	snapOpts.ParentID = headSnapshotID(dagStore, *branch)
+	snapInfo, err := snapStore.Create("", snapOpts)
 	if err != nil {
 		return err
 	}
 	node, err := dagStore.AppendNode(dag.StepNode{
 		Branch:         *branch,
 		SnapshotID:     snapInfo.ID,
+		GitRef:         snapInfo.GitRef,
 		ConversationID: *convID,
 		SessionID:      *sessionID,
 		TraceID:        *traceID,
@@ -364,7 +373,11 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 		return json.NewEncoder(stdout).Encode(nodes)
 	}
 	for _, n := range nodes {
-		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, n.Note)
+		if n.GitRef != "" {
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, n.Note)
+		} else {
+			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, n.Note)
+		}
 	}
 	return nil
 }
@@ -810,13 +823,16 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	snapInfo, err := snapStore.Create("", parseOptions(*ignoreFlag))
+	snapOpts := parseOptions(*ignoreFlag)
+	snapOpts.ParentID = headSnapshotID(dagStore, *branch)
+	snapInfo, err := snapStore.Create("", snapOpts)
 	if err != nil {
 		return err
 	}
 	node, err := dagStore.AppendNode(dag.StepNode{
 		Branch:         *branch,
 		SnapshotID:     snapInfo.ID,
+		GitRef:         snapInfo.GitRef,
 		ConversationID: convID,
 		SessionID:      sessionID,
 		TraceID:        toolID,
@@ -857,6 +873,28 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\n", node.ID, node.Branch, node.SnapshotID)
 	}
 	return nil
+}
+
+func headSnapshotID(dagStore *dag.FileStore, branch string) string {
+	if dagStore == nil {
+		return ""
+	}
+	if branch == "" {
+		if head, ok := dagStore.Head(); ok {
+			return head.SnapshotID
+		}
+		return ""
+	}
+	branches, _ := dagStore.Branches()
+	headID, ok := branches[branch]
+	if !ok {
+		return ""
+	}
+	head, err := dagStore.Get(headID)
+	if err != nil {
+		return ""
+	}
+	return head.SnapshotID
 }
 
 func firstNonEmpty(vals ...string) string {

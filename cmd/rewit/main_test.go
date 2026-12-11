@@ -463,4 +463,17 @@ func TestCLI_HookWorkflow(t *testing.T) {
 	if len(entries) != 1 || entries[0].Input != `{"CommandLine":"go test ./..."}` {
 		t.Fatalf("unexpected stored entries for %s: %+v", res2.Step.ID, entries)
 	}
+
+	// Verify hook step 2 created an incremental delta snapshot with ParentID = step 1 snapshot.
+	snapStore, err := snapshot.NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info2, err := snapStore.Get(res2.Step.SnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info2.ParentID != res1.Step.SnapshotID || info2.ChangedCount != 0 {
+		t.Fatalf("expected delta snapshot with parent=%s changed=0, got %+v", res1.Step.SnapshotID, info2)
+	}
 }

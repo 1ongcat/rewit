@@ -40,13 +40,22 @@ var defaultIgnored = map[string]bool{
 type Options struct {
 	// Ignore lists top-level entry names to skip (in addition to .git and .rewit).
 	Ignore map[string]bool
+	// ParentID optionally specifies a parent snapshot ID to create an incremental
+	// delta snapshot containing only added/modified files.
+	ParentID string
+	// GitRef optionally overrides the auto-detected "<branch>@<commit>" tag.
+	GitRef string
 }
 
 // Info describes a stored workspace snapshot.
 type Info struct {
-	ID        string    `json:"id"`
-	Path      string    `json:"path"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           string    `json:"id"`
+	Path         string    `json:"path"`
+	CreatedAt    time.Time `json:"created_at"`
+	ParentID     string    `json:"parent_id,omitempty"`
+	GitRef       string    `json:"git_ref,omitempty"`
+	ChangedCount int       `json:"changed_count,omitempty"`
+	DeletedCount int       `json:"deleted_count,omitempty"`
 }
 
 // Store manages APFS zero-copy snapshots inside <workspace>/.rewit/snapshots.
@@ -87,6 +96,8 @@ func (s *Store) SnapshotPath(id string) (string, error) {
 }
 
 // Create takes a zero-copy APFS snapshot of WorkspaceRoot.
+// When opts.ParentID is set, only files added or modified since ParentID are
+// cloned into the snapshot's files/ directory alongside a manifest.json index.
 // If id is empty, a time-ordered unique ID is generated.
 func (s *Store) Create(id string, opts Options) (Info, error) {
 	if id == "" {
@@ -96,14 +107,13 @@ func (s *Store) Create(id string, opts Options) (Info, error) {
 			return Info{}, err
 		}
 	}
-	dst, err := s.SnapshotPath(id)
-	if err != nil {
+	if _, err := s.SnapshotPath(id); err != nil {
 		return Info{}, err
 	}
 	if err := s.Init(); err != nil {
 		return Info{}, err
 	}
-	if err := CloneWorkspace(s.WorkspaceRoot, dst, opts); err != nil {
+	if err := s.createDeltaSnapshot(id, opts); err != nil {
 		return Info{}, err
 	}
 	return s.Get(id)
@@ -121,7 +131,32 @@ func (s *Store) Restore(id string, opts Options) error {
 	} else if err != nil {
 		return fmt.Errorf("snapshot: stat %s: %w", id, err)
 	}
-	return RestoreWorkspace(snapPath, s.WorkspaceRoot, opts)
+	hasM, err := s.hasManifest(id)
+	if err != nil {
+		return err
+	}
+	if !hasM {
+		return RestoreWorkspace(snapPath, s.WorkspaceRoot, opts)
+	}
+
+	m, err := s.LoadManifest(id)
+	if err != nil {
+		return err
+	}
+	wsEntries, err := os.ReadDir(s.WorkspaceRoot)
+	if err != nil {
+		return fmt.Errorf("snapshot: read workspace dir: %w", err)
+	}
+	for _, entry := range wsEntries {
+		name := entry.Name()
+		if isIgnored(name, opts) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(s.WorkspaceRoot, name)); err != nil {
+			return fmt.Errorf("snapshot: remove workspace entry %s: %w", name, err)
+		}
+	}
+	return s.materializeManifest(m, s.WorkspaceRoot)
 }
 
 // Fork clones snapshot id into a separate working directory dstDir on the same APFS volume.
@@ -135,7 +170,36 @@ func (s *Store) Fork(id, dstDir string, opts Options) error {
 	} else if err != nil {
 		return fmt.Errorf("snapshot: stat %s: %w", id, err)
 	}
-	return CloneWorkspace(snapPath, dstDir, opts)
+	hasM, err := s.hasManifest(id)
+	if err != nil {
+		return err
+	}
+	if !hasM {
+		return CloneWorkspace(snapPath, dstDir, opts)
+	}
+	if dstDir == "" {
+		return errors.New("snapshot: dstDir must be non-empty")
+	}
+	if err := checkNesting(s.WorkspaceRoot, dstDir, opts); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dstDir); err == nil {
+		return fmt.Errorf("snapshot: destination already exists: %s", dstDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("snapshot: lstat destination: %w", err)
+	}
+	m, err := s.LoadManifest(id)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return fmt.Errorf("snapshot: create destination dir: %w", err)
+	}
+	if err := s.materializeManifest(m, dstDir); err != nil {
+		_ = os.RemoveAll(dstDir)
+		return err
+	}
+	return nil
 }
 
 // Get returns metadata for snapshot id.
@@ -154,11 +218,20 @@ func (s *Store) Get(id string) (Info, error) {
 	if !st.IsDir() {
 		return Info{}, fmt.Errorf("snapshot: %s is not a directory", id)
 	}
-	return Info{
+	info := Info{
 		ID:        id,
 		Path:      snapPath,
 		CreatedAt: st.ModTime(),
-	}, nil
+	}
+	if hasM, err := s.hasManifest(id); err == nil && hasM {
+		if m, err := s.LoadManifest(id); err == nil {
+			info.ParentID = m.ParentID
+			info.GitRef = m.GitRef
+			info.ChangedCount = len(m.Changed)
+			info.DeletedCount = len(m.Deleted)
+		}
+	}
+	return info, nil
 }
 
 // List returns all snapshots in the store ordered by CreatedAt ascending (then ID).
@@ -192,7 +265,8 @@ func (s *Store) List() ([]Info, error) {
 	return infos, nil
 }
 
-// Delete removes snapshot id from the store.
+// Delete removes snapshot id from the store after promoting any files still
+// referenced by surviving delta snapshots.
 func (s *Store) Delete(id string) error {
 	snapPath, err := s.SnapshotPath(id)
 	if err != nil {
@@ -202,6 +276,9 @@ func (s *Store) Delete(id string) error {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	} else if err != nil {
 		return fmt.Errorf("snapshot: stat %s: %w", id, err)
+	}
+	if err := s.promoteReferencesBeforeDelete(id); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(snapPath); err != nil {
 		return fmt.Errorf("snapshot: delete %s: %w", id, err)

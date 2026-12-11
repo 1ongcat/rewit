@@ -48,6 +48,7 @@ type StepNode struct {
 	ParentID       string    `json:"parent_id,omitempty"`
 	Branch         string    `json:"branch"`
 	SnapshotID     string    `json:"snapshot_id"`
+	GitRef         string    `json:"git_ref,omitempty"`
 	ConversationID string    `json:"conversation_id,omitempty"`
 	SessionID      string    `json:"session_id,omitempty"`
 	TraceID        string    `json:"trace_id,omitempty"`
@@ -412,6 +413,9 @@ func formatNodeLabel(n StepNode, isHead bool) string {
 	fmt.Fprintf(&b, "%s [%s]", n.ID, n.Branch)
 	if isHead {
 		b.WriteString(" *HEAD")
+	}
+	if n.GitRef != "" {
+		fmt.Fprintf(&b, " <%s>", n.GitRef)
 	}
 	fmt.Fprintf(&b, " (%s)", n.SnapshotID)
 	if n.Note != "" {
