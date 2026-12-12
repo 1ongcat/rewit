@@ -73,6 +73,12 @@ func collectDocuments(
 				scope = string(dag.DecisionScopeBranch)
 			}
 			var bodyParts []string
+			if d.Intent != "" {
+				bodyParts = append(bodyParts, "Intent: "+d.Intent)
+			}
+			if len(d.Constraints) > 0 {
+				bodyParts = append(bodyParts, "Constraints: "+strings.Join(d.Constraints, ", "))
+			}
 			if d.Question != "" {
 				bodyParts = append(bodyParts, "Q: "+d.Question)
 			}
@@ -81,6 +87,9 @@ func collectDocuments(
 			}
 			if len(d.Rejected) > 0 {
 				bodyParts = append(bodyParts, "Rejected: "+strings.Join(d.Rejected, ", "))
+			}
+			for _, op := range d.Opinions {
+				bodyParts = append(bodyParts, strings.TrimSpace(op.Author+" "+op.Role+" "+op.Stance+" "+op.Suggestion+" "+op.Reasoning))
 			}
 			if d.DecidedBy != "" {
 				bodyParts = append(bodyParts, "By: "+d.DecidedBy)

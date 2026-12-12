@@ -438,6 +438,10 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		if err != nil {
 			return errorResult(err)
 		}
+		archiveRep, err := dagStore.ArchiveBeforeLatestCheckpoint()
+		if err != nil {
+			return errorResult(err)
+		}
 		truthStore, err := truth.NewFileStore(ws)
 		if err != nil {
 			return errorResult(err)
@@ -447,10 +451,12 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			return errorResult(err)
 		}
 		out := map[string]any{
-			"step":          node,
-			"snapshot":      snapInfo,
-			"pruned":        pruned,
-			"lessons_count": lessonsCount,
+			"step":             node,
+			"snapshot":         snapInfo,
+			"pruned":           pruned,
+			"archived_entries": archiveRep.ArchivedEntries,
+			"archive_files":    archiveRep.ArchiveFiles,
+			"lessons_count":    lessonsCount,
 		}
 		if lessonsCount > 0 {
 			out["lessons_path"] = lessonsPath

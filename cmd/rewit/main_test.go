@@ -886,10 +886,14 @@ func TestCLI_DecisionsWorkflow(t *testing.T) {
 	if err := run([]string{
 		"step", "-C", ws,
 		"-note", "implement decision",
+		"-intent", "preserve why decisions were made across sessions",
+		"-constraints", "zero-CGO,64K-chunks",
 		"-question", "How to record user decisions?",
 		"-decision", "First-class Decision on StepNode",
 		"-rejected", "note-only,claim-only",
 		"-rationale", "Structured tree, handoff, and commit message",
+		"-opinion", "architect|support|Attach Intent and Opinions to Decision|Survives rewind and handoff",
+		"-opinion", `{"author":"reviewer","stance":"warn","suggestion":"Avoid polluting tool_io","reasoning":"Keep replay deterministic","adopted":true}`,
 		"-decision-scope", "global",
 		"-json",
 	}, &out, &errBuf); err != nil {
@@ -902,13 +906,16 @@ func TestCLI_DecisionsWorkflow(t *testing.T) {
 	if stepNode.Decision == nil || stepNode.Decision.Choice != "First-class Decision on StepNode" || stepNode.Decision.Scope != dag.DecisionScopeGlobal {
 		t.Fatalf("unexpected step decision: %+v", stepNode.Decision)
 	}
+	if stepNode.Decision.Intent != "preserve why decisions were made across sessions" || len(stepNode.Decision.Opinions) != 2 {
+		t.Fatalf("unexpected intent/opinions: %+v", stepNode.Decision)
+	}
 
 	// log -decisions should list the recorded decision.
 	out.Reset()
 	if err := run([]string{"log", "-C", ws, "-decisions"}, &out, &errBuf); err != nil {
 		t.Fatalf("log -decisions failed: %v (%s)", err, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "[global]") || !strings.Contains(out.String(), "First-class Decision on StepNode") {
+	if !strings.Contains(out.String(), "[global]") || !strings.Contains(out.String(), "First-class Decision on StepNode") || !strings.Contains(out.String(), "opinions=2") {
 		t.Fatalf("unexpected log -decisions output:\n%s", out.String())
 	}
 
@@ -921,12 +928,15 @@ func TestCLI_DecisionsWorkflow(t *testing.T) {
 		t.Fatalf("unexpected summarize commit output:\n%s", out.String())
 	}
 
-	// handoff should render User Decisions section.
+	// handoff should render User Decisions section including Intent and Opinions.
 	out.Reset()
 	if err := run([]string{"handoff", "-C", ws}, &out, &errBuf); err != nil {
 		t.Fatalf("handoff failed: %v (%s)", err, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "## User Decisions") || !strings.Contains(out.String(), "First-class Decision on StepNode") {
+	if !strings.Contains(out.String(), "## User Decisions") ||
+		!strings.Contains(out.String(), "First-class Decision on StepNode") ||
+		!strings.Contains(out.String(), "Intent: preserve why decisions were made across sessions") ||
+		!strings.Contains(out.String(), "Opinion [architect (support)]") {
 		t.Fatalf("unexpected handoff output:\n%s", out.String())
 	}
 }

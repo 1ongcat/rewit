@@ -126,12 +126,15 @@ func decisionArg(args map[string]any) *dag.Decision {
 			return nil
 		}
 		return &dag.Decision{
-			Question:  strArg(args, "question"),
-			Choice:    v,
-			Rejected:  strSliceArg(args, "rejected"),
-			Rationale: strArg(args, "rationale"),
-			Scope:     dag.DecisionScope(strArg(args, "decision_scope")),
-			DecidedBy: strArg(args, "decided_by"),
+			Intent:      strArg(args, "intent"),
+			Constraints: strSliceArg(args, "constraints"),
+			Question:    strArg(args, "question"),
+			Choice:      v,
+			Rejected:    strSliceArg(args, "rejected"),
+			Rationale:   strArg(args, "rationale"),
+			Opinions:    opinionsArg(args),
+			Scope:       dag.DecisionScope(strArg(args, "decision_scope")),
+			DecidedBy:   strArg(args, "decided_by"),
 		}
 	case map[string]any:
 		choice := strArg(v, "choice")
@@ -139,16 +142,47 @@ func decisionArg(args map[string]any) *dag.Decision {
 			return nil
 		}
 		return &dag.Decision{
-			Question:  strArg(v, "question"),
-			Choice:    choice,
-			Rejected:  strSliceArg(v, "rejected"),
-			Rationale: strArg(v, "rationale"),
-			Scope:     dag.DecisionScope(strArg(v, "scope")),
-			DecidedBy: strArg(v, "decided_by"),
+			Intent:      strArg(v, "intent"),
+			Constraints: strSliceArg(v, "constraints"),
+			Question:    strArg(v, "question"),
+			Choice:      choice,
+			Rejected:    strSliceArg(v, "rejected"),
+			Rationale:   strArg(v, "rationale"),
+			Opinions:    opinionsArg(v),
+			Scope:       dag.DecisionScope(strArg(v, "scope")),
+			DecidedBy:   strArg(v, "decided_by"),
 		}
 	default:
 		return nil
 	}
+}
+
+func opinionsArg(args map[string]any) []dag.Opinion {
+	raw, ok := args["opinions"]
+	if !ok || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var out []dag.Opinion
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, dag.Opinion{
+			Author:      strArg(m, "author"),
+			Role:        strArg(m, "role"),
+			Stance:      strArg(m, "stance"),
+			Suggestion:  strArg(m, "suggestion"),
+			Reasoning:   strArg(m, "reasoning"),
+			EvidenceRef: strArg(m, "evidence_ref"),
+			Adopted:     boolArg(m, "adopted"),
+		})
+	}
+	return out
 }
 
 func textResult(text string) toolResult {

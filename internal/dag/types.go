@@ -36,16 +36,32 @@ const (
 	DecisionScopeGlobal DecisionScope = "global"
 )
 
+// Opinion records a collaborator's (human reviewer, subagent, or peer agent)
+// advice, stance, and underlying reasoning on a Decision.
+type Opinion struct {
+	Author      string `json:"author"`
+	Role        string `json:"role,omitempty"`
+	Stance      string `json:"stance,omitempty"`
+	Suggestion  string `json:"suggestion"`
+	Reasoning   string `json:"reasoning,omitempty"`
+	EvidenceRef string `json:"evidence_ref,omitempty"`
+	Adopted     bool   `json:"adopted,omitempty"`
+}
+
 // Decision records an explicit user (or agent) architectural/workflow choice
-// attached to a causal step or timeline transition (step, fork, rewind, apply).
+// attached to a causal step or timeline transition (step, fork, rewind, apply),
+// including the user's underlying intent and any collaborator opinions.
 type Decision struct {
-	Question  string        `json:"question,omitempty"`
-	Choice    string        `json:"choice"`
-	Rejected  []string      `json:"rejected,omitempty"`
-	Rationale string        `json:"rationale,omitempty"`
-	Scope     DecisionScope `json:"scope,omitempty"`
-	DecidedBy string        `json:"decided_by,omitempty"`
-	DecidedAt time.Time     `json:"decided_at,omitempty"`
+	Intent      string        `json:"intent,omitempty"`
+	Constraints []string      `json:"constraints,omitempty"`
+	Question    string        `json:"question,omitempty"`
+	Choice      string        `json:"choice"`
+	Rejected    []string      `json:"rejected,omitempty"`
+	Rationale   string        `json:"rationale,omitempty"`
+	Opinions    []Opinion     `json:"opinions,omitempty"`
+	Scope       DecisionScope `json:"scope,omitempty"`
+	DecidedBy   string        `json:"decided_by,omitempty"`
+	DecidedAt   time.Time     `json:"decided_at,omitempty"`
 }
 
 // IsEmpty reports whether the decision carries no choice.
@@ -151,27 +167,65 @@ func normalizeDecision(d *Decision, fallbackTime time.Time) (*Decision, error) {
 			rejected = append(rejected, trimmed)
 		}
 	}
+	var constraints []string
+	for _, c := range d.Constraints {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			constraints = append(constraints, trimmed)
+		}
+	}
+	var opinions []Opinion
+	for _, op := range d.Opinions {
+		normOp := Opinion{
+			Author:      strings.TrimSpace(op.Author),
+			Role:        strings.TrimSpace(op.Role),
+			Stance:      strings.ToLower(strings.TrimSpace(op.Stance)),
+			Suggestion:  strings.TrimSpace(op.Suggestion),
+			Reasoning:   strings.TrimSpace(op.Reasoning),
+			EvidenceRef: strings.TrimSpace(op.EvidenceRef),
+			Adopted:     op.Adopted,
+		}
+		if normOp.Author == "" && normOp.Suggestion == "" && normOp.Reasoning == "" {
+			continue
+		}
+		if normOp.Author == "" {
+			normOp.Author = "collaborator"
+		}
+		opinions = append(opinions, normOp)
+	}
 	decidedAt := d.DecidedAt
 	if decidedAt.IsZero() {
 		decidedAt = fallbackTime
 	}
 	out := &Decision{
-		Question:  strings.TrimSpace(d.Question),
-		Choice:    choice,
-		Rejected:  rejected,
-		Rationale: strings.TrimSpace(d.Rationale),
-		Scope:     scope,
-		DecidedBy: decidedBy,
-		DecidedAt: decidedAt,
+		Intent:      strings.TrimSpace(d.Intent),
+		Constraints: constraints,
+		Question:    strings.TrimSpace(d.Question),
+		Choice:      choice,
+		Rejected:    rejected,
+		Rationale:   strings.TrimSpace(d.Rationale),
+		Opinions:    opinions,
+		Scope:       scope,
+		DecidedBy:   decidedBy,
+		DecidedAt:   decidedAt,
 	}
 	return out, nil
 }
 
 func cloneDecision(d Decision) Decision {
+	if len(d.Constraints) > 0 {
+		con := make([]string, len(d.Constraints))
+		copy(con, d.Constraints)
+		d.Constraints = con
+	}
 	if len(d.Rejected) > 0 {
 		rej := make([]string, len(d.Rejected))
 		copy(rej, d.Rejected)
 		d.Rejected = rej
+	}
+	if len(d.Opinions) > 0 {
+		ops := make([]Opinion, len(d.Opinions))
+		copy(ops, d.Opinions)
+		d.Opinions = ops
 	}
 	return d
 }

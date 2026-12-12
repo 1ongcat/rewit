@@ -51,36 +51,76 @@ func parseOptions(raw string) snapshot.Options {
 }
 
 type decisionFlags struct {
-	choice    *string
-	question  *string
-	rejected  *string
-	rationale *string
-	scope     *string
-	decidedBy *string
+	intent      *string
+	constraints *string
+	choice      *string
+	question    *string
+	rejected    *string
+	rationale   *string
+	opinions    stringSliceFlag
+	scope       *string
+	decidedBy   *string
 }
 
 func bindDecisionFlags(fs *flag.FlagSet) *decisionFlags {
-	return &decisionFlags{
-		choice:    fs.String("decision", "", "user decision choice recorded on this causal transition"),
-		question:  fs.String("question", "", "optional question/dilemma for the recorded decision"),
-		rejected:  fs.String("rejected", "", "comma-separated rejected alternatives for the decision"),
-		rationale: fs.String("rationale", "", "optional rationale for the recorded decision"),
-		scope:     fs.String("decision-scope", "branch", "decision scope: branch | global"),
-		decidedBy: fs.String("decided-by", "user", "decision actor: user | agent"),
+	df := &decisionFlags{
+		intent:      fs.String("intent", "", "why the user wants to do this (underlying goal)"),
+		constraints: fs.String("constraints", "", "comma-separated hard constraints for the decision"),
+		choice:      fs.String("decision", "", "user decision choice recorded on this causal transition"),
+		question:    fs.String("question", "", "optional question/dilemma for the recorded decision"),
+		rejected:    fs.String("rejected", "", "comma-separated rejected alternatives for the decision"),
+		rationale:   fs.String("rationale", "", "optional rationale for the recorded decision"),
+		scope:       fs.String("decision-scope", "branch", "decision scope: branch | global"),
+		decidedBy:   fs.String("decided-by", "user", "decision actor: user | agent"),
 	}
+	fs.Var(&df.opinions, "opinion", "collaborator opinion as JSON or 'author|stance|suggestion|reasoning' (repeatable)")
+	return df
 }
 
 func (df *decisionFlags) build() *dag.Decision {
 	if df == nil || strings.TrimSpace(*df.choice) == "" {
 		return nil
 	}
+	var opinions []dag.Opinion
+	for _, raw := range df.opinions {
+		if op, ok := parseOpinionFlag(raw); ok {
+			opinions = append(opinions, op)
+		}
+	}
 	return &dag.Decision{
-		Question:  *df.question,
-		Choice:    *df.choice,
-		Rejected:  splitCSV(*df.rejected),
-		Rationale: *df.rationale,
-		Scope:     dag.DecisionScope(*df.scope),
-		DecidedBy: *df.decidedBy,
+		Intent:      *df.intent,
+		Constraints: splitCSV(*df.constraints),
+		Question:    *df.question,
+		Choice:      *df.choice,
+		Rejected:    splitCSV(*df.rejected),
+		Rationale:   *df.rationale,
+		Opinions:    opinions,
+		Scope:       dag.DecisionScope(*df.scope),
+		DecidedBy:   *df.decidedBy,
+	}
+}
+
+func parseOpinionFlag(raw string) (dag.Opinion, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return dag.Opinion{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var op dag.Opinion
+		if err := json.Unmarshal([]byte(trimmed), &op); err == nil {
+			return op, true
+		}
+	}
+	parts := strings.SplitN(trimmed, "|", 4)
+	switch len(parts) {
+	case 1:
+		return dag.Opinion{Suggestion: parts[0]}, true
+	case 2:
+		return dag.Opinion{Author: parts[0], Suggestion: parts[1]}, true
+	case 3:
+		return dag.Opinion{Author: parts[0], Stance: parts[1], Suggestion: parts[2]}, true
+	default:
+		return dag.Opinion{Author: parts[0], Stance: parts[1], Suggestion: parts[2], Reasoning: parts[3]}, true
 	}
 }
 

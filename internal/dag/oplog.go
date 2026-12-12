@@ -13,39 +13,54 @@ import (
 )
 
 func (s *FileStore) load() error {
-	if _, err := os.Stat(s.OplogPath); errors.Is(err, os.ErrNotExist) {
+	_, oplogErr := os.Stat(s.OplogPath)
+	_, archiveErr := os.Stat(s.ArchiveDir())
+	if errors.Is(oplogErr, os.ErrNotExist) && errors.Is(archiveErr, os.ErrNotExist) {
 		return nil
 	}
 	return flock.WithRLock(s.OplogPath+".lock", func() error {
-		f, err := os.Open(s.OplogPath)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		archiveFiles, err := listArchiveFiles(s.ArchiveDir())
 		if err != nil {
-			return fmt.Errorf("dag: open oplog: %w", err)
+			return err
 		}
-		defer f.Close()
-
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		lineNum := 0
-		for scanner.Scan() {
-			lineNum++
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
+		for _, archivePath := range archiveFiles {
+			if err := s.loadFile(archivePath); err != nil {
+				return err
 			}
-			var entry OplogEntry
-			if err := json.Unmarshal([]byte(line), &entry); err != nil {
-				return fmt.Errorf("dag: parse oplog line %d: %w", lineNum, err)
-			}
-			s.applyEntry(entry)
 		}
-		if err := scanner.Err(); err != nil {
-			return fmt.Errorf("dag: scan oplog: %w", err)
-		}
-		return nil
+		return s.loadFile(s.OplogPath)
 	})
+}
+
+func (s *FileStore) loadFile(path string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("dag: open oplog %s: %w", path, err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var entry OplogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return fmt.Errorf("dag: parse oplog %s line %d: %w", path, lineNum, err)
+		}
+		s.applyEntry(entry)
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("dag: scan oplog %s: %w", path, err)
+	}
+	return nil
 }
 
 func (s *FileStore) writeEntry(entry OplogEntry) error {

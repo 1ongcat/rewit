@@ -188,11 +188,17 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 				scope = dag.DecisionScopeBranch
 			}
 			line := fmt.Sprintf("%s\t[%s]\top=%s\tbranch=%s\tchoice=%q", rec.StepID, scope, rec.Op, rec.Branch, rec.Decision.Choice)
+			if rec.Decision.Intent != "" {
+				line += fmt.Sprintf("\tintent=%q", rec.Decision.Intent)
+			}
 			if len(rec.Decision.Rejected) > 0 {
 				line += fmt.Sprintf("\trejected=%q", strings.Join(rec.Decision.Rejected, ","))
 			}
 			if rec.Decision.Rationale != "" {
 				line += fmt.Sprintf("\trationale=%q", rec.Decision.Rationale)
+			}
+			if len(rec.Decision.Opinions) > 0 {
+				line += fmt.Sprintf("\topinions=%d", len(rec.Decision.Opinions))
 			}
 			fmt.Fprintln(stdout, line)
 		}
@@ -325,12 +331,14 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 }
 
 type checkpointResult struct {
-	Step         *dag.StepNode  `json:"step,omitempty"`
-	Snapshot     *snapshot.Info `json:"snapshot,omitempty"`
-	Pruned       []string       `json:"pruned,omitempty"`
-	LessonsCount int            `json:"lessons_count,omitempty"`
-	LessonsPath  string         `json:"lessons_path,omitempty"`
-	DryRun       bool           `json:"dry_run,omitempty"`
+	Step            *dag.StepNode  `json:"step,omitempty"`
+	Snapshot        *snapshot.Info `json:"snapshot,omitempty"`
+	Pruned          []string       `json:"pruned,omitempty"`
+	ArchivedEntries int            `json:"archived_entries,omitempty"`
+	ArchiveFiles    []string       `json:"archive_files,omitempty"`
+	LessonsCount    int            `json:"lessons_count,omitempty"`
+	LessonsPath     string         `json:"lessons_path,omitempty"`
+	DryRun          bool           `json:"dry_run,omitempty"`
 }
 
 func runCheckpoint(args []string, stdout, stderr io.Writer) error {
@@ -391,6 +399,10 @@ func runCheckpoint(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	archiveRep, err := dagStore.ArchiveBeforeLatestCheckpoint()
+	if err != nil {
+		return err
+	}
 
 	truthStore, err := truth.NewFileStore(*ws)
 	if err != nil {
@@ -402,10 +414,12 @@ func runCheckpoint(args []string, stdout, stderr io.Writer) error {
 	}
 
 	res := checkpointResult{
-		Step:         &node,
-		Snapshot:     &snapInfo,
-		Pruned:       pruned,
-		LessonsCount: lessonsCount,
+		Step:            &node,
+		Snapshot:        &snapInfo,
+		Pruned:          pruned,
+		ArchivedEntries: archiveRep.ArchivedEntries,
+		ArchiveFiles:    archiveRep.ArchiveFiles,
+		LessonsCount:    lessonsCount,
 	}
 	if lessonsCount > 0 {
 		res.LessonsPath = lessonsPath
@@ -413,6 +427,6 @@ func runCheckpoint(args []string, stdout, stderr io.Writer) error {
 	if *jsonOut {
 		return json.NewEncoder(stdout).Encode(res)
 	}
-	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\tlessons=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned), lessonsCount)
+	fmt.Fprintf(stdout, "%s\tsnapshot=%s\tgit=%s\tpruned=%d\tarchived=%d\tlessons=%d\n", node.ID, snapInfo.ID, snapInfo.GitRef, len(pruned), archiveRep.ArchivedEntries, lessonsCount)
 	return nil
 }

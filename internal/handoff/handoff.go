@@ -168,6 +168,12 @@ func RenderMarkdown(p Pack) string {
 				scope = dag.DecisionScopeBranch
 			}
 			fmt.Fprintf(&b, "- **[%s]** `%s` (%s): %s\n", scope, rec.StepID, rec.Op, rec.Decision.Choice)
+			if rec.Decision.Intent != "" {
+				fmt.Fprintf(&b, "  - Intent: %s\n", rec.Decision.Intent)
+			}
+			if len(rec.Decision.Constraints) > 0 {
+				fmt.Fprintf(&b, "  - Constraints: `%s`\n", strings.Join(rec.Decision.Constraints, "`, `"))
+			}
 			if rec.Decision.Question != "" {
 				fmt.Fprintf(&b, "  - Question: %s\n", rec.Decision.Question)
 			}
@@ -176,6 +182,26 @@ func RenderMarkdown(p Pack) string {
 			}
 			if rec.Decision.Rationale != "" {
 				fmt.Fprintf(&b, "  - Rationale: %s\n", rec.Decision.Rationale)
+			}
+			for _, op := range rec.Decision.Opinions {
+				meta := op.Author
+				if op.Role != "" {
+					meta += "/" + op.Role
+				}
+				if op.Stance != "" {
+					meta += " (" + op.Stance + ")"
+				}
+				if op.Adopted {
+					meta += " [adopted]"
+				}
+				fmt.Fprintf(&b, "  - Opinion [%s]: %s", meta, op.Suggestion)
+				if op.Reasoning != "" {
+					fmt.Fprintf(&b, " — %s", op.Reasoning)
+				}
+				if op.EvidenceRef != "" {
+					fmt.Fprintf(&b, " (ref: `%s`)", op.EvidenceRef)
+				}
+				b.WriteByte('\n')
 			}
 		}
 		b.WriteByte('\n')

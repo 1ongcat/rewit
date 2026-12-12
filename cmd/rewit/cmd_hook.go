@@ -264,6 +264,9 @@ func buildSessionStartContext(ws string, dagStore *dag.FileStore) string {
 		}
 		for _, rec := range decisions[start:] {
 			fmt.Fprintf(&b, "- [%s] %s", rec.Decision.Scope, rec.Decision.Choice)
+			if rec.Decision.Intent != "" {
+				fmt.Fprintf(&b, " [intent: %s]", rec.Decision.Intent)
+			}
 			if rec.Decision.Rationale != "" {
 				fmt.Fprintf(&b, " (%s)", rec.Decision.Rationale)
 			}

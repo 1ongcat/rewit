@@ -263,6 +263,9 @@ func RenderPRMarkdown(s CommitSummary) string {
 				scope = dag.DecisionScopeBranch
 			}
 			fmt.Fprintf(&b, "- **[%s]** %s", scope, rec.Decision.Choice)
+			if rec.Decision.Intent != "" {
+				fmt.Fprintf(&b, " [intent: %s]", rec.Decision.Intent)
+			}
 			if len(rec.Decision.Rejected) > 0 {
 				fmt.Fprintf(&b, " (rejected: `%s`)", strings.Join(rec.Decision.Rejected, "`, `"))
 			}

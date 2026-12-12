@@ -3,7 +3,7 @@ package mcp
 func toolDefinitions() []toolDef {
 	wsProp := map[string]any{"type": "string", "description": "Workspace directory (defaults to server root)"}
 	decisionProp := map[string]any{
-		"description": "Optional user decision (string shorthand for choice, or object {question, choice, rejected, rationale, scope, decided_by})",
+		"description": "Optional user decision (string shorthand for choice, or object {intent, constraints, question, choice, rejected, rationale, opinions, scope, decided_by})",
 		"oneOf": []map[string]any{
 			{"type": "string"},
 			{

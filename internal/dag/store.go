@@ -390,9 +390,7 @@ func (s *FileStore) LatestCheckpointID() string {
 
 	for i := len(s.order) - 1; i >= 0; i-- {
 		id := s.order[i]
-		note := s.nodes[id].Note
-		if note == "post-commit" || note == "checkpoint" ||
-			strings.HasPrefix(note, "post-commit:") || strings.HasPrefix(note, "checkpoint:") {
+		if isCheckpointNote(s.nodes[id].Note) {
 			return id
 		}
 	}
@@ -472,9 +470,7 @@ func (s *FileStore) Status() TimelineStatus {
 	var cpID string
 	for i := len(s.order) - 1; i >= 0; i-- {
 		id := s.order[i]
-		note := s.nodes[id].Note
-		if note == "post-commit" || note == "checkpoint" ||
-			strings.HasPrefix(note, "post-commit:") || strings.HasPrefix(note, "checkpoint:") {
+		if isCheckpointNote(s.nodes[id].Note) {
 			cpID = id
 			break
 		}
@@ -522,6 +518,11 @@ func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
 	return rev, nil
+}
+
+func isCheckpointNote(note string) bool {
+	return note == "post-commit" || note == "checkpoint" ||
+		strings.HasPrefix(note, "post-commit:") || strings.HasPrefix(note, "checkpoint:")
 }
 
 func validateBranch(branch string) error {

@@ -421,3 +421,67 @@ func TestFileStore_DecisionsPersistenceAndScoping(t *testing.T) {
 		t.Fatalf("expected decision badges in ASCII tree:\n%s", ascii)
 	}
 }
+
+func TestFileStore_DecisionIntentAndOpinions(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := store.AppendNode(StepNode{
+		ID:         "s_intent",
+		SnapshotID: "snap_intent",
+		Note:       "design-archive",
+		Decision: &Decision{
+			Intent:      "  keep LLM context under 64KiB per archive  ",
+			Constraints: []string{" zero-CGO ", "", "append-only"},
+			Choice:      "Rotate pre-checkpoint oplog to dated 64KiB chunks",
+			Opinions: []Opinion{
+				{
+					Author:      " reviewer-a ",
+					Role:        " architect ",
+					Stance:      "SUGGEST",
+					Suggestion:  "Keep active oplog.jsonl unsharded ",
+					Reasoning:   " Avoid breaking flock and watch ",
+					EvidenceRef: "internal/dag/oplog.go",
+					Adopted:     true,
+				},
+				{}, // empty opinion should be dropped
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendNode: %v", err)
+	}
+	if n.Decision.Intent != "keep LLM context under 64KiB per archive" {
+		t.Fatalf("unexpected intent: %q", n.Decision.Intent)
+	}
+	if len(n.Decision.Constraints) != 2 || n.Decision.Constraints[0] != "zero-CGO" {
+		t.Fatalf("unexpected constraints: %+v", n.Decision.Constraints)
+	}
+	if len(n.Decision.Opinions) != 1 || n.Decision.Opinions[0].Stance != "suggest" || !n.Decision.Opinions[0].Adopted {
+		t.Fatalf("unexpected opinions: %+v", n.Decision.Opinions)
+	}
+
+	reloaded, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	recs := reloaded.Decisions("")
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 decision, got %d", len(recs))
+	}
+	if recs[0].Decision.Intent != "keep LLM context under 64KiB per archive" ||
+		len(recs[0].Decision.Opinions) != 1 ||
+		recs[0].Decision.Opinions[0].Author != "reviewer-a" {
+		t.Fatalf("unexpected reloaded decision: %+v", recs[0].Decision)
+	}
+
+	// Mutating returned slice must not affect internal store state.
+	recs[0].Decision.Opinions[0].Author = "mutated"
+	recs2 := reloaded.Decisions("")
+	if recs2[0].Decision.Opinions[0].Author != "reviewer-a" {
+		t.Fatalf("expected deep-cloned opinions, got %q", recs2[0].Decision.Opinions[0].Author)
+	}
+}
