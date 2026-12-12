@@ -11,6 +11,7 @@
 | `just` | 專案任務入口 | 優先使用 `just --list` recipes；提交/驗證必跑 `just check` |
 | `go` | 編譯、格式化、測試與 `vet` | 本機為 `darwin/arm64`（`GOARM64=v9.2,lse,crypto`） |
 | `staticcheck` | 進階靜態分析 | 已整合進 `just lint` 與 `just check` |
+| `govulncheck` | Go 依賴與標準庫漏洞掃描 | 透過 `just vuln` 執行 |
 | `gopls` | Go Language Server | 編輯器補全、跳轉與診斷 |
 
 ### 2. 架構整合與資料檢視工具（對應 M1–M5）
@@ -30,9 +31,10 @@
 
 ## 開發與驗證規範
 
-1. **驗證指令**：修改任何 Go 檔案後，一律執行 `just check`（依序執行 `gofmt -l`、`go vet ./...`、`staticcheck ./...`、`go test -v ./...`）。
-2. **編譯指令**：使用 `just build`（已帶 `-trimpath -ldflags="-s -w"` 產出 `bin/rewit`）。
-3. **APFS `clonefile(2)` 邊界**：
+1. **驗證指令**：修改任何 Go 檔案後，一律執行 `just check`（依序執行 `gofmt -l`、`go vet ./...`、`staticcheck ./...`、`go test -v ./...`）；並可視需要搭配 `just test-race` 與 `just vuln`。
+2. **編譯與安裝**：使用 `just build`（已帶 `-trimpath -ldflags="-s -w"` 產出 `bin/rewit`），或使用 `just install` 編譯並更新至 `~/.local/bin/rewit`。
+3. **APFS `clonefile(2)` 與忽略邊界**：
    - `CloneWorkspace` / `RestoreWorkspace` 的來源與目標必須位於**同一 APFS volume**（跨 volume 會觸發 `EXDEV`）。
-   - 所有快照與還原操作**不得**修改或覆寫頂層 `.git` 與 `.rewit`。
+   - 所有快照與還原操作**不得**修改或覆寫頂層 `.git` 與 `.rewit`（永遠保護，不可被取消忽略）。
+   - 快照、還原、Fork 與 Diff 透過 `IgnoreMatcher` 自動忽略內建建置／快取目錄（`target/`、`node_modules/`、`.build/`、`.venv/`、`__pycache__/`、`.DS_Store` 等）、`.git/info/exclude`、`.gitignore`（含子目錄巢狀規則）與 `.rewitignore`（支援 `!pattern` 反向覆寫）；還原時必須保留頂層與巢狀被忽略的路徑。
 4. **依賴原則**：核心引擎（`cmd/rewit`、`internal/*`）維持純 Go（僅依賴 `golang.org/x/sys/unix` 等輕量套件，不引入 CGO）。
