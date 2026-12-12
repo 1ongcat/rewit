@@ -1,9 +1,9 @@
 # `rewit` 專案規劃（Causal Epistemic Runtime）
 
 > **來源**：抽離並延伸自 `pcp-concept/plan/pcp-ext.md` 之「組合一（`1 + 3 + 5`）」。  
-> **建立日期**：2026-12-11  
+> **建立日期**：2026-12-11（架構現況校準：2026-12-12）  
 > **專案路徑**：`/Volumes/XG6/rewit`  
-> **核心心智模型**：**「兩個 Git Commit 之間的 Agent 微歷史 ＋ 執行現場 Rewind（`rewind` + `git` / `re-wit`）」**——Git 負責管理「跨 commit」的正式版本歷史，`rewit` 則專注於「單次 commit 週期內（上一個 `post-commit` baseline 到下一次 `git commit`）」的因果時間線與工作區暫存演化。透過獨立 Shadow Store（`.rewit`）＋ APFS COW `clonefile`，在不碰觸 `.git` 的前提下將每一步封裝為 `(fs_snapshot, tool_io, trace_id, epistemic_claims)` 因果節點，提供 `step -> rewind -> fork -> diff -> checkpoint/gc` 一級操作。
+> **核心心智模型**：**「兩個 Git Commit 之間的 Agent 微歷史 ＋ 執行現場 Rewind（`rewind` + `git` / `re-wit`）」**——Git 負責管理「跨 commit」的正式版本歷史，`rewit` 則專注於「單次 commit 週期內（上一個 `post-commit` baseline 到下一次 `git commit`）」的因果時間線與工作區暫存演化。透過獨立 Shadow Store（`.rewit`）＋ APFS COW `clonefile`，在不碰觸 `.git` 的前提下將每一步封裝為 `(fs_snapshot, tool_io, trace_id, epistemic_claims, decisions)` 因果節點，提供 `step -> rewind -> fork/try -> diff -> handoff/summarize -> checkpoint/gc` 一級操作，並以跨 commit 存活的 `pinned lessons` 與結構化 `Decision` 承接長期專案記憶。
 
 > **為何收斂於「兩個 Commit 之間」**：
 > - **視覺化可控**：`rewit tree` 預設只繪製最新 `checkpoint`（`post-commit`）之後的步驟與分支（需看全量才加 `-all`），避免長期累積導致圖面過於複雜。
@@ -43,33 +43,51 @@
 ## 3. 技術選型與系統邊界
 
 - **核心引擎（Go）**：
-  - 透過 `golang.org/x/sys/unix` 原生呼叫 macOS `Clonefile` / UDS / process group，編譯為單一零依賴執行檔（`~/.local/bin/rewit`）。
-  - 目前以無 CGO 依賴的 `oplog.jsonl` + 記憶體索引作為輕量開局，保留 `Store` 介面以便日後視需要替換為 SQLite。
+  - 透過 `golang.org/x/sys/unix` 原生呼叫 macOS `Clonefile` / `flock` / `kqueue` / UDS / process group，編譯為單一零 CGO 依賴執行檔（`~/.local/bin/rewit`）。
+  - 以無 CGO 依賴的 `oplog.jsonl`（含按日期與 64KiB 分片歸檔機制）+ 記憶體索引作為輕量儲存，保留 `Store` 介面以便日後視需要替換為 SQLite。
   - **熱快照 vs 冷壓縮（XNU / APFS 原生路徑，零 CGO）**：熱快照維持 `clonefile(2)` COW 零拷貝；冷歷史快照透過 `/usr/bin/ditto --hfsCompression`（APFS 透明壓縮 `UF_COMPRESSED`，仍可隨時 `clonefile` 還原）與 `/usr/bin/aa archive -a lzfse`（Apple Archive LZFSE `.aar` 封存）處理，不引入 CGO 依賴。
-  - **命名空間與 ID 邊界**：快照目錄維持扁平 `.rewit/snapshots/<snapshot_id>`（利於跨分支共享與 GC）；`conversation_id`、`session_id` 與 `trace_id` 則記錄於 M2 `StepNode` / `oplog.jsonl` 索引欄位中。
+  - **命名空間與 ID 邊界**：快照目錄維持扁平 `.rewit/snapshots/<snapshot_id>`（利於跨分支共享與 GC）；`conversation_id`、`session_id` 與 `trace_id` 記錄於 M2 `StepNode` / `oplog.jsonl` 索引欄位中。
+  - **搜尋與記憶邊界（只存指標，不吞原始對話）**：`internal/search` 為零外部依賴、無 embedding 模型的純 Go 混合搜尋（BM25 + 字元 n-gram TF-IDF + 有界 Damerau-Levenshtein + RRF），專注檢索 `step`、`decision`、`claim`、`lesson` 並預設過濾 `stale` / `superseded` 項目。**不索引原始 conversation transcript**：命中後透過 `conversation_id` / `session_id` 指標交由外部 harness 回溯，避免將聊天雜訊與特定 client 格式耦合進 `.rewit`。
 - **上層整合彈性**：
-  - 若需複雜 AST / 符號解析或快速接 MCP / LLM SDK，透過 CLI pipe 或外部外掛（`difft`、`ast-grep`、輕量 Bun sidecar）處理，不將重型 runtime 綁死在核心快照層。
+  - 透過內建 MCP Server（`internal/mcp`）、CLI pipe 或外部外掛（`difft`、`ast-grep`、輕量 Bun sidecar）對接 Agent 與語法分析，不將重型 runtime 綁死在核心快照層。
 - **系統邊界（與 `agy-pcp`、`組合二` 解耦）**：
-  - **`agy-pcp`**：維持純粹的 HTTP/3 代理、前綴穩定（`stabilizer.rs` 凍結）與遙測取證；`rewit` 發出的 LLM 請求透過 `agy-pcp` 轉發，僅以 `x-trace-id` / `snapshot_id` header 做鬆耦合關聯。
+  - **`agy-pcp`**：維持純粹的 HTTP/3 代理、前綴穩定（`stabilizer.rs` 凍結）與遙測取證；`rewit` 透過 `internal/telemetry` 關聯 `agy-pcp` `telemetry.jsonl`（`x-trace-id` / `snapshot_id` / `prefix_drift` / cache hit）。
   - **可選沙盒策略（Tool Runner Edge）**：日常互動開發不強制套用常駐沙盒；僅在 `--unattended` / `--untrusted` 時於 Tool Runner 邊緣掛載 macOS Seatbelt / worktree 隔離。
   - **組合二（`4 + 6` Ambient Gate + Governor）**：當多條平行分支同時重播需要 GPU/ANE/統一記憶體仲裁時，交由 `aapl_kit` 生態（`aapl_reactor` + `aapl_sched`）延伸的資源治理層控管。
 
 ---
 
-## 4. 模組拆解與漸進實作路線（M1 → M5）
+## 4. 模組分層與實作現況
+
+`rewit` 區分為**核心原語層（M1–M5 + 併發鎖）**與**上層 Agent 整合層**：核心層維持高穩定與零外部依賴，外圍整合層只消費核心資料，不反向污染快照與 DAG 狀態機。
+
+### 4.1 核心原語層（M1 → M5 + 基礎設施）
 
 ```text
 M1: snapshot  ──▶  M2: dag  ──▶  M3: replay  ──▶  M4: diff  ──▶  M5: truth
 (APFS COW)       (時間線樹)     (I/O 錄影/重播)    (平行分支比對)   (失效標記/GC)
 ```
 
-| 階段 | 套件 | 職責 | 目前進度 |
-| :--- | :--- | :--- | :--- |
-| **M1** | `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`） | `Store`、`Compress`/`Archive` 與 CLI 已完成並通過測試 |
-| **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | `FileStore`、`oplog.jsonl`、CLI（`step`/`rewind`/`fork`/`log`）已完成並通過測試 |
-| **M3** | `internal/replay` | Tool I/O 錄影與存根重播（`ModeRecord` / `ModeStub`） | `FileStore`、`Runner`（含 `SetLiveStep`）與 CLI 已完成並通過測試 |
-| **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案與 Typed Delta 比對 | `CompareSnapshots`、`CompareToolIO`、`CompareNodes` 與 `rewit diff` CLI 已完成並通過測試 |
-| **M5** | `internal/truth` | 沿因果邊標記 `active` / `stale` / `superseded` 與未達快照 GC | `FileStore`、`Reconcile`、`GC`（含 `.aar` 歸檔）與 CLI 已完成並通過測試 |
+| 階段 / 套件 | 職責 | 目前進度 |
+| :--- | :--- | :--- |
+| **M1** `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`）、delta 與冷壓縮 | 已完成並通過測試 |
+| **M2** `internal/dag` | 因果節點、`oplog.jsonl`（含按日期 64KiB 分片歸檔）、`Decision` 紀錄（intent / opinions / rejected / rationale）與視覺化樹 | 已完成並通過測試 |
+| **M3** `internal/replay` | Tool I/O 錄影與存根重播（`ModeRecord` / `ModeStub`、`SetLiveStep`） | 已完成並通過測試（實戰低頻，維持極簡凍結） |
+| **M4** `internal/diff` | 平行時間線檔案 diff、Tool I/O diff 與三方合併套用（`apply`） | 已完成並通過測試 |
+| **M5** `internal/truth` | 檔案雜湊證據失效判定（`active` / `stale` / `superseded`）、跨 commit `pinned lessons`（`.rewit/lessons.md`）與 GC（`.aar` 歸檔） | 已完成並通過測試 |
+| **Lock** `internal/flock` | 跨進程檔案鎖，保護多 Agent 併發讀寫 `.rewit` 狀態 | 已完成並通過測試 |
+
+### 4.2 Agent 整合與工作流層（實戰演化模組）
+
+| 套件 | 職責 | 定位與邊界 |
+| :--- | :--- | :--- |
+| `internal/mcp` | 提供 Agent 直接呼叫的 MCP Server 工具集 | 消費核心層與整合層操作，與 CLI 共享語意 |
+| `internal/setup` | `rewit init` / `rewit doctor`、`.git/info/exclude`、Git hooks 與 `.agents/hooks.json` 初始化 | 零摩擦導入與環境健檢 |
+| `internal/matrix` | `rewit try` 平行 APFS COW 工作區實驗與自動晉升首個通過測試的分支 | 把 M1/M4 落地為高頻平行試錯工作流 |
+| `internal/handoff` | `rewit handoff`（AST/符號 delta + decisions + active claims）與 `rewit summarize`（commit/PR 草稿） | 取代冗長自然語言交接與手動整理 commit 訊息 |
+| `internal/search` | 雙語（CJK + 英文/程式碼）Epistemic-aware 混合模糊語意搜尋（BM25 + n-gram + Damerau-Levenshtein + RRF） | 只搜 `.rewit` 結構化紀錄並回傳 `conversation_id` 指標 |
+| `internal/reconcile` | 基於 `kqueue` 的邊緣喚醒監控與 level-triggered 狀態收斂 | 自動維護證據失效與狀態一致性 |
+| `internal/telemetry` | `rewit trace` 關聯 `agy-pcp` `telemetry.jsonl`，追蹤 `prefix_drift` 與快取命中率 | 只讀遙測關聯，不介入代理轉發 |
 
 ---
 
