@@ -152,20 +152,11 @@ func (s *Store) Restore(id string, opts Options) error {
 	if err != nil {
 		return err
 	}
-	wsEntries, err := os.ReadDir(s.WorkspaceRoot)
-	if err != nil {
-		return fmt.Errorf("snapshot: read workspace dir: %w", err)
+	matcher := NewIgnoreMatcher(s.WorkspaceRoot, opts)
+	if err := cleanWorkspaceForRestore(s.WorkspaceRoot, matcher); err != nil {
+		return err
 	}
-	for _, entry := range wsEntries {
-		name := entry.Name()
-		if isIgnored(name, opts) {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(s.WorkspaceRoot, name)); err != nil {
-			return fmt.Errorf("snapshot: remove workspace entry %s: %w", name, err)
-		}
-	}
-	return s.materializeManifest(m, s.WorkspaceRoot)
+	return s.materializeManifest(m, s.WorkspaceRoot, matcher)
 }
 
 // ApplyFile copies a single relative path from snapshot id into WorkspaceRoot
@@ -271,7 +262,8 @@ func (s *Store) Fork(id, dstDir string, opts Options) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return fmt.Errorf("snapshot: create destination dir: %w", err)
 	}
-	if err := s.materializeManifest(m, dstDir); err != nil {
+	matcher := NewIgnoreMatcher(s.WorkspaceRoot, opts)
+	if err := s.materializeManifest(m, dstDir, matcher); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return err
 	}
@@ -461,15 +453,17 @@ func CloneWorkspace(srcDir, dstDir string, opts Options) error {
 		return fmt.Errorf("snapshot: create destination dir: %w", err)
 	}
 
-	if err := cloneEntries(srcDir, dstDir, entries, opts); err != nil {
+	matcher := NewIgnoreMatcher(srcDir, opts)
+	if err := cloneEntries(srcDir, dstDir, "", entries, matcher); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return err
 	}
 	return nil
 }
 
-// RestoreWorkspace replaces non-ignored top-level entries in workspaceDir with
-// APFS zero-copy clones from snapDir, preserving .git, .rewit, and opts.Ignore.
+// RestoreWorkspace replaces non-ignored entries in workspaceDir with
+// APFS zero-copy clones from snapDir, preserving .git, .rewit, ignored
+// build artifacts, .gitignore/.rewitignore entries, and opts.Ignore.
 func RestoreWorkspace(snapDir, workspaceDir string, opts Options) error {
 	if snapDir == "" || workspaceDir == "" {
 		return errors.New("snapshot: snapDir and workspaceDir must be non-empty")
@@ -480,36 +474,81 @@ func RestoreWorkspace(snapDir, workspaceDir string, opts Options) error {
 		return fmt.Errorf("snapshot: read snapshot dir: %w", err)
 	}
 
-	wsEntries, err := os.ReadDir(workspaceDir)
+	matcher := NewIgnoreMatcher(workspaceDir, opts)
+	if err := cleanWorkspaceForRestore(workspaceDir, matcher); err != nil {
+		return err
+	}
+
+	return cloneEntries(snapDir, workspaceDir, "", snapEntries, matcher)
+}
+
+func cleanWorkspaceForRestore(workspaceDir string, matcher *IgnoreMatcher) error {
+	_, err := cleanDirForRestore(workspaceDir, "", matcher)
+	return err
+}
+
+func cleanDirForRestore(dir, relPrefix string, matcher *IgnoreMatcher) (bool, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("snapshot: read workspace dir: %w", err)
+		return false, fmt.Errorf("snapshot: read workspace dir %s: %w", dir, err)
 	}
-
-	for _, entry := range wsEntries {
-		name := entry.Name()
-		if isIgnored(name, opts) {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(workspaceDir, name)); err != nil {
-			return fmt.Errorf("snapshot: remove workspace entry %s: %w", name, err)
-		}
-	}
-
-	return cloneEntries(snapDir, workspaceDir, snapEntries, opts)
-}
-
-func isIgnored(name string, opts Options) bool {
-	return defaultIgnored[name] || opts.Ignore[name]
-}
-
-func cloneEntries(srcDir, dstDir string, entries []os.DirEntry, opts Options) error {
+	kept := false
 	for _, entry := range entries {
 		name := entry.Name()
-		if isIgnored(name, opts) {
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		isDir := entry.IsDir()
+		if matcher.MatchPath(rel, isDir) {
+			kept = true
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		if !isDir {
+			if err := os.Remove(fullPath); err != nil {
+				return false, fmt.Errorf("snapshot: remove workspace entry %s: %w", rel, err)
+			}
+			continue
+		}
+		childKept, err := cleanDirForRestore(fullPath, rel, matcher)
+		if err != nil {
+			return false, err
+		}
+		if childKept {
+			kept = true
+		} else if err := os.Remove(fullPath); err != nil {
+			return false, fmt.Errorf("snapshot: remove workspace dir %s: %w", rel, err)
+		}
+	}
+	return kept, nil
+}
+
+func cloneEntries(srcDir, dstDir, relPrefix string, entries []os.DirEntry, matcher *IgnoreMatcher) error {
+	for _, entry := range entries {
+		name := entry.Name()
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		isDir := entry.IsDir()
+		if matcher.MatchPath(rel, isDir) {
 			continue
 		}
 		srcPath := filepath.Join(srcDir, name)
 		dstPath := filepath.Join(dstDir, name)
+		if isDir {
+			if st, err := os.Lstat(dstPath); err == nil && st.IsDir() {
+				subEntries, err := os.ReadDir(srcPath)
+				if err != nil {
+					return fmt.Errorf("snapshot: read source dir %s: %w", srcPath, err)
+				}
+				if err := cloneEntries(srcPath, dstPath, rel, subEntries, matcher); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if err := unix.Clonefile(srcPath, dstPath, unix.CLONE_NOFOLLOW); err != nil {
 			if errors.Is(err, unix.EXDEV) {
 				return fmt.Errorf("%w (%s -> %s): %w", ErrCrossVolume, srcPath, dstPath, err)
@@ -537,7 +576,8 @@ func checkNesting(srcDir, dstDir string, opts Options) error {
 		return nil
 	}
 	top := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-	if !isIgnored(top, opts) {
+	matcher := NewIgnoreMatcher(absSrc, opts)
+	if !matcher.MatchPath(rel, true) {
 		return fmt.Errorf("snapshot: destination %s is inside non-ignored source entry %s", dstDir, top)
 	}
 	return nil

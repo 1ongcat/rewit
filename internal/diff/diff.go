@@ -267,6 +267,7 @@ func toolKey(rec replay.ToolIO) string {
 
 func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry, error) {
 	entries := make(map[string]fileEntry)
+	matcher := snapshot.NewIgnoreMatcher(root, snapshot.Options{Ignore: extraIgnore})
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -278,14 +279,14 @@ func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry,
 		if rel == "." {
 			return nil
 		}
-		top := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-		if top == ".git" || top == ".rewit" || extraIgnore[top] {
-			if d.IsDir() {
+		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
+		if matcher.MatchPath(rel, isDir) {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() {
+		if isDir {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -344,17 +345,18 @@ func compareSnapshotStore(snapStore *snapshot.Store, leftID, rightID string, opt
 		return nil, fmt.Errorf("diff: load right manifest: %w", err)
 	}
 
+	matcher := snapshot.NewIgnoreMatcher(snapStore.WorkspaceRoot, snapshot.Options{Ignore: opts.Ignore})
 	seen := make(map[string]bool, len(leftM.Files)+len(rightM.Files))
 	paths := make([]string, 0, len(leftM.Files)+len(rightM.Files))
 	for p := range leftM.Files {
-		if opts.Ignore[topPathComponent(p)] {
+		if matcher.MatchPath(p, false) {
 			continue
 		}
 		seen[p] = true
 		paths = append(paths, p)
 	}
 	for p := range rightM.Files {
-		if opts.Ignore[topPathComponent(p)] || seen[p] {
+		if matcher.MatchPath(p, false) || seen[p] {
 			continue
 		}
 		paths = append(paths, p)
@@ -411,12 +413,4 @@ func manifestEntryHash(e snapshot.FileEntry) string {
 		return "symlink:" + e.Symlink
 	}
 	return e.SHA256
-}
-
-func topPathComponent(relSlash string) string {
-	idx := strings.IndexByte(relSlash, '/')
-	if idx == -1 {
-		return relSlash
-	}
-	return relSlash[:idx]
 }

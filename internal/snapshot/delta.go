@@ -183,6 +183,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	if opts.SourceDir != "" {
 		srcRoot = opts.SourceDir
 	}
+	matcher := NewIgnoreMatcher(srcRoot, opts)
 
 	gitRef := opts.GitRef
 	if gitRef == "" {
@@ -209,15 +210,15 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 			return nil
 		}
 
-		top := topComponent(relNative)
-		if isIgnored(top, opts) {
-			if d.IsDir() {
+		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
+		if matcher.MatchPath(relNative, isDir) {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 
-		if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
+		if isDir {
 			return nil
 		}
 
@@ -291,7 +292,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 
 	if hasParent {
 		for rel := range parentManifest.Files {
-			if !seen[rel] && !isIgnored(topComponent(filepath.FromSlash(rel)), opts) {
+			if !seen[rel] && !matcher.MatchPath(rel, false) {
 				manifest.Deleted = append(manifest.Deleted, rel)
 			}
 		}
@@ -333,9 +334,12 @@ func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS in
 	return nil
 }
 
-func (s *Store) materializeManifest(m Manifest, dstDir string) error {
+func (s *Store) materializeManifest(m Manifest, dstDir string, matcher *IgnoreMatcher) error {
 	keys := make([]string, 0, len(m.Files))
 	for rel := range m.Files {
+		if matcher != nil && matcher.MatchPath(rel, false) {
+			continue
+		}
 		keys = append(keys, rel)
 	}
 	sort.Strings(keys)
@@ -442,6 +446,7 @@ func (s *Store) promoteReferencesBeforeDelete(targetID string) error {
 
 func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, error) {
 	files := make(map[string]FileEntry)
+	matcher := NewIgnoreMatcher(root, opts)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -453,13 +458,14 @@ func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, 
 		if relNative == "." {
 			return nil
 		}
-		if isIgnored(topComponent(relNative), opts) {
-			if d.IsDir() {
+		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
+		if matcher.MatchPath(relNative, isDir) {
+			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
+		if isDir {
 			return nil
 		}
 		info, err := d.Info()
@@ -496,14 +502,6 @@ func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, 
 		return nil, fmt.Errorf("snapshot: index %s: %w", root, err)
 	}
 	return files, nil
-}
-
-func topComponent(relNative string) string {
-	idx := strings.IndexRune(relNative, filepath.Separator)
-	if idx == -1 {
-		return relNative
-	}
-	return relNative[:idx]
 }
 
 func hashFileSHA256(path string) (string, error) {
