@@ -38,6 +38,8 @@ type hookPayload struct {
 	ConversationSn string          `json:"conversation_id"`
 	SessionID      string          `json:"sessionId"`
 	SessionSnk     string          `json:"session_id"`
+	StepIdx        *int            `json:"stepIdx"`
+	StepIdxSnk     *int            `json:"step_idx"`
 	HookEventName  string          `json:"hookEventName"`
 	HookEventSnk   string          `json:"hook_event_name"`
 	Event          string          `json:"event"`
@@ -103,6 +105,10 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	convID := firstNonEmpty(p.ConversationID, p.ConversationSn)
 	sessionID := firstNonEmpty(p.SessionID, p.SessionSnk)
+	agentStepIdx := p.StepIdx
+	if agentStepIdx == nil {
+		agentStepIdx = p.StepIdxSnk
+	}
 	eventName := firstNonEmpty(p.HookEventName, p.HookEventSnk, p.Event, "hook")
 
 	tc := p.ToolCall
@@ -174,6 +180,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		ConversationID: convID,
 		SessionID:      sessionID,
 		TraceID:        toolID,
+		AgentStepIdx:   agentStepIdx,
 		Note:           note,
 		Verified:       verified,
 		VerifiedBy:     verifiedBy,
@@ -249,9 +256,20 @@ func buildSessionStartContext(ws string, dagStore *dag.FileStore) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[rewit context] branch=%s steps_since_checkpoint=%d", st.ActiveBranch, st.StepsSinceCheckpoint)
+	fmt.Fprintf(&b, "[rewit context] branch=%s", st.ActiveBranch)
+	if st.HeadSeq > 0 {
+		fmt.Fprintf(&b, " step=#%d", st.HeadSeq)
+	}
+	if st.HeadAgentStepIdx != nil {
+		fmt.Fprintf(&b, " agent_step=%d", *st.HeadAgentStepIdx)
+	}
+	fmt.Fprintf(&b, " steps_since_checkpoint=%d", st.StepsSinceCheckpoint)
 	if st.LastGreenID != "" {
-		fmt.Fprintf(&b, " last_green=%s", st.LastGreenID)
+		if st.LastGreenSeq > 0 {
+			fmt.Fprintf(&b, " last_green=%s(#%d)", st.LastGreenID, st.LastGreenSeq)
+		} else {
+			fmt.Fprintf(&b, " last_green=%s", st.LastGreenID)
+		}
 	}
 	b.WriteByte('\n')
 

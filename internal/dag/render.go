@@ -144,6 +144,12 @@ func formatNodeLabel(n StepNode, isHead bool) string {
 		fmt.Fprintf(&b, " <%s>", n.GitRef)
 	}
 	fmt.Fprintf(&b, " (%s)", n.SnapshotID)
+	if n.Seq > 0 {
+		fmt.Fprintf(&b, " #%d", n.Seq)
+	}
+	if n.AgentStepIdx != nil {
+		fmt.Fprintf(&b, " agent_step=%d", *n.AgentStepIdx)
+	}
 	if n.Note != "" {
 		fmt.Fprintf(&b, " %q", n.Note)
 	}

@@ -223,6 +223,14 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 		return json.NewEncoder(stdout).Encode(nodes)
 	}
 	for _, n := range nodes {
+		seqTag := ""
+		if n.Seq > 0 {
+			seqTag = fmt.Sprintf("\t#%d", n.Seq)
+		}
+		agentTag := ""
+		if n.AgentStepIdx != nil {
+			agentTag = fmt.Sprintf("\tagent_step=%d", *n.AgentStepIdx)
+		}
 		greenTag := ""
 		if n.Verified {
 			greenTag = "\t[green]"
@@ -232,9 +240,9 @@ func runLog(args []string, stdout, stderr io.Writer) error {
 			decisionTag = fmt.Sprintf("\tdecision=%q", n.Decision.Choice)
 		}
 		if n.GitRef != "" {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
+			fmt.Fprintf(stdout, "%s%s%s\tbranch=%s\tgit=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, seqTag, agentTag, n.Branch, n.GitRef, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
 		} else {
-			fmt.Fprintf(stdout, "%s\tbranch=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
+			fmt.Fprintf(stdout, "%s%s%s\tbranch=%s\tsnapshot=%s\tparent=%s%s%s\t%s\n", n.ID, seqTag, agentTag, n.Branch, n.SnapshotID, n.ParentID, greenTag, decisionTag, n.Note)
 		}
 	}
 	return nil
@@ -280,9 +288,14 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	if *jsonOut {
 		return json.NewEncoder(stdout).Encode(res)
 	}
-	fmt.Fprintf(stdout, "branch=%s\thead=%s\tcheckpoint=%s\tsteps=%d\tbranches=%d\tsnapshots=%d\tlessons=%d",
-		res.ActiveBranch,
-		res.HeadID,
+	fmt.Fprintf(stdout, "branch=%s\thead=%s", res.ActiveBranch, res.HeadID)
+	if res.HeadSeq > 0 {
+		fmt.Fprintf(stdout, "\tstep=#%d", res.HeadSeq)
+	}
+	if res.HeadAgentStepIdx != nil {
+		fmt.Fprintf(stdout, "\tagent_step=%d", *res.HeadAgentStepIdx)
+	}
+	fmt.Fprintf(stdout, "\tcheckpoint=%s\tsteps=%d\tbranches=%d\tsnapshots=%d\tlessons=%d",
 		res.LatestCheckpointID,
 		res.StepsSinceCheckpoint,
 		len(res.Branches),
@@ -290,7 +303,11 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 		res.PinnedLessonsCount,
 	)
 	if res.LastGreenID != "" {
-		fmt.Fprintf(stdout, "\tlast_green=%s", res.LastGreenID)
+		if res.LastGreenSeq > 0 {
+			fmt.Fprintf(stdout, "\tlast_green=%s(#%d)", res.LastGreenID, res.LastGreenSeq)
+		} else {
+			fmt.Fprintf(stdout, "\tlast_green=%s", res.LastGreenID)
+		}
 	}
 	fmt.Fprintln(stdout)
 	return nil

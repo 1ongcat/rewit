@@ -91,6 +91,7 @@ const (
 // StepNode represents a single causal node in the rewit timeline DAG.
 type StepNode struct {
 	ID             string    `json:"id"`
+	Seq            int       `json:"seq,omitempty"`
 	ParentID       string    `json:"parent_id,omitempty"`
 	Branch         string    `json:"branch"`
 	SnapshotID     string    `json:"snapshot_id"`
@@ -98,6 +99,7 @@ type StepNode struct {
 	ConversationID string    `json:"conversation_id,omitempty"`
 	SessionID      string    `json:"session_id,omitempty"`
 	TraceID        string    `json:"trace_id,omitempty"`
+	AgentStepIdx   *int      `json:"agent_step_idx,omitempty"`
 	Note           string    `json:"note,omitempty"`
 	Verified       bool      `json:"verified,omitempty"`
 	VerifiedBy     string    `json:"verified_by,omitempty"`
@@ -134,11 +136,14 @@ const (
 type TimelineStatus struct {
 	ActiveBranch         string            `json:"active_branch"`
 	HeadID               string            `json:"head_id,omitempty"`
+	HeadSeq              int               `json:"head_seq,omitempty"`
+	HeadAgentStepIdx     *int              `json:"head_agent_step_idx,omitempty"`
 	HeadSnapshotID       string            `json:"head_snapshot_id,omitempty"`
 	HeadGitRef           string            `json:"head_git_ref,omitempty"`
 	LatestCheckpointID   string            `json:"latest_checkpoint_id,omitempty"`
 	StepsSinceCheckpoint int               `json:"steps_since_checkpoint"`
 	LastGreenID          string            `json:"last_green_id,omitempty"`
+	LastGreenSeq         int               `json:"last_green_seq,omitempty"`
 	Branches             map[string]string `json:"branches,omitempty"`
 }
 

@@ -485,3 +485,56 @@ func TestFileStore_DecisionIntentAndOpinions(t *testing.T) {
 		t.Fatalf("expected deep-cloned opinions, got %q", recs2[0].Decision.Opinions[0].Author)
 	}
 }
+
+func TestFileStore_SeqAndAgentStepIdx(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idx0 := 0
+	n1, err := store.AppendNode(StepNode{
+		ID:           "s1",
+		SnapshotID:   "snap_1",
+		AgentStepIdx: &idx0,
+		Verified:     true,
+		Note:         "green base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1.Seq != 1 || n1.AgentStepIdx == nil || *n1.AgentStepIdx != 0 {
+		t.Fatalf("unexpected n1 seq/agent_step_idx: %+v", n1)
+	}
+
+	idx19 := 19
+	n2, err := store.AppendNode(StepNode{
+		ID:           "s2",
+		SnapshotID:   "snap_2",
+		AgentStepIdx: &idx19,
+		Note:         "edit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2.Seq != 2 || n2.AgentStepIdx == nil || *n2.AgentStepIdx != 19 {
+		t.Fatalf("unexpected n2 seq/agent_step_idx: %+v", n2)
+	}
+
+	forkNode, err := store.Fork("s1", "alt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forkNode.Seq != 2 {
+		t.Fatalf("expected forkNode.Seq=2, got %d", forkNode.Seq)
+	}
+	if _, err := store.Rewind("s2"); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.Status()
+	if st.HeadSeq != 2 || st.HeadAgentStepIdx == nil || *st.HeadAgentStepIdx != 19 || st.LastGreenSeq != 1 {
+		t.Fatalf("unexpected status seq fields: %+v", st)
+	}
+}

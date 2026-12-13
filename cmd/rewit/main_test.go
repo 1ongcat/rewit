@@ -432,6 +432,7 @@ func TestCLI_HookWorkflow(t *testing.T) {
 		"workspacePaths": []string{ws},
 		"conversationId": "conv-1",
 		"sessionId":      "sess-1",
+		"stepIdx":        19,
 		"hookEventName":  "PostToolUse",
 		"toolCall": map[string]any{
 			"id":       "tc-42",
@@ -450,6 +451,9 @@ func TestCLI_HookWorkflow(t *testing.T) {
 	}
 	if res2.Step.Note != "PostToolUse:run_command" || res2.Step.TraceID != "tc-42" {
 		t.Fatalf("unexpected step 2: %+v", res2.Step)
+	}
+	if res2.Step.Seq != 2 || res2.Step.AgentStepIdx == nil || *res2.Step.AgentStepIdx != 19 {
+		t.Fatalf("expected seq=2 and agent_step_idx=19 on step 2, got %+v", res2.Step)
 	}
 	if res2.ToolIO == nil || res2.ToolIO.StepID != res2.Step.ID || res2.ToolIO.ToolName != "run_command" || res2.ToolIO.Output != "PASS" {
 		t.Fatalf("unexpected tool_io 2: %+v", res2.ToolIO)
@@ -1060,18 +1064,37 @@ func TestCLI_InitDoctorAndSessionStartInject(t *testing.T) {
 		t.Fatalf("expected 1 injectStep, got %+v", hookOut)
 	}
 	msg := hookOut.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, "step=#3") || !strings.Contains(msg, "(#2)") {
+		t.Fatalf("expected step=#3 and last_green (#2) in SessionStart context:\n%s", msg)
+	}
 	if !strings.Contains(msg, "Use pure Go") || !strings.Contains(msg, "Same volume required") {
 		t.Fatalf("expected decision and pinned lesson in SessionStart context:\n%s", msg)
 	}
 
-	// Simulate PostToolUse hook with -inject-context -> should emit {}.
-	postPayload := fmt.Sprintf(`{"cwd":%q,"conversationId":"conv-1","hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"edit_file"}}`, ws)
+	// Simulate PostToolUse hook with -inject-context and stepIdx -> should emit {}.
+	postPayload := fmt.Sprintf(`{"cwd":%q,"conversationId":"conv-1","stepIdx":7,"hookEventName":"PostToolUse","toolCall":{"id":"t1","name":"edit_file"}}`, ws)
 	out.Reset()
 	if err := runWithStdin([]string{"hook", "-inject-context"}, strings.NewReader(postPayload), &out, &errBuf); err != nil {
 		t.Fatalf("hook PostToolUse failed: %v (%s)", err, errBuf.String())
 	}
 	if strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("expected {} for PostToolUse inject-context, got %q", out.String())
+	}
+
+	// Verify status and timeline show #seq and agent_step.
+	out.Reset()
+	if err := run([]string{"status", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("status failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "step=#4") || !strings.Contains(out.String(), "agent_step=7") {
+		t.Fatalf("expected step=#4 and agent_step=7 in status output:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"log", "-C", ws}, &out, &errBuf); err != nil {
+		t.Fatalf("log failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "#4") || !strings.Contains(out.String(), "agent_step=7") {
+		t.Fatalf("expected #4 and agent_step=7 in log output:\n%s", out.String())
 	}
 }
 

@@ -84,6 +84,9 @@ func (s *FileStore) AppendNode(node StepNode) (StepNode, error) {
 	} else if _, ok := s.nodes[node.ParentID]; !ok {
 		return StepNode{}, fmt.Errorf("%w: parent %s", ErrNotFound, node.ParentID)
 	}
+	if node.Seq <= 0 {
+		node.Seq = s.nextSeqLocked(node.ParentID)
+	}
 	if node.CreatedAt.IsZero() {
 		node.CreatedAt = time.Now().UTC()
 	}
@@ -151,6 +154,7 @@ func (s *FileStore) ForkWithDecision(fromID, newBranch string, decision *Decisio
 	}
 	forkNode := StepNode{
 		ID:             id,
+		Seq:            s.nextSeqLocked(parent.ID),
 		ParentID:       parent.ID,
 		Branch:         newBranch,
 		SnapshotID:     parent.SnapshotID,
@@ -463,6 +467,8 @@ func (s *FileStore) Status() TimelineStatus {
 		Branches:     branches,
 	}
 	if head, ok := s.nodes[headID]; ok {
+		st.HeadSeq = head.Seq
+		st.HeadAgentStepIdx = head.AgentStepIdx
 		st.HeadSnapshotID = head.SnapshotID
 		st.HeadGitRef = head.GitRef
 	}
@@ -479,6 +485,9 @@ func (s *FileStore) Status() TimelineStatus {
 
 	if headID != "" {
 		if anc, err := s.ancestorsLocked(headID); err == nil {
+			if st.HeadSeq == 0 {
+				st.HeadSeq = len(anc)
+			}
 			counting := cpID == ""
 			for _, n := range anc {
 				if n.ID == cpID {
@@ -492,12 +501,30 @@ func (s *FileStore) Status() TimelineStatus {
 			for i := len(anc) - 1; i >= 0; i-- {
 				if anc[i].Verified {
 					st.LastGreenID = anc[i].ID
+					if anc[i].Seq > 0 {
+						st.LastGreenSeq = anc[i].Seq
+					} else {
+						st.LastGreenSeq = i + 1
+					}
 					break
 				}
 			}
 		}
 	}
 	return st
+}
+
+func (s *FileStore) nextSeqLocked(parentID string) int {
+	if parentID == "" {
+		return 1
+	}
+	if parent, ok := s.nodes[parentID]; ok && parent.Seq > 0 {
+		return parent.Seq + 1
+	}
+	if anc, err := s.ancestorsLocked(parentID); err == nil {
+		return len(anc) + 1
+	}
+	return 1
 }
 
 func (s *FileStore) ancestorsLocked(id string) ([]StepNode, error) {
