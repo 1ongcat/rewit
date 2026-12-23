@@ -196,9 +196,22 @@ func runWatch(args []string, stdout, stderr io.Writer) error {
 	keep := fs.Int("keep", 32, "rolling window: keep at most N newest snapshots (0 disables)")
 	coldAfter := fs.Duration("cold-after", reconcile.DefaultColdAfter, "APFS-compress non-HEAD snapshots older than this duration (0 disables)")
 	orphanTTL := fs.Duration("orphan-ttl", reconcile.DefaultOrphanTTL, "clean leftover .rewit/tmp worktrees older than this duration (0 disables)")
+	gateSocket := fs.String("gate-socket", "", "optional aapl_gate.sock path (or \"auto\" to use AAPL_GATE_SOCKET / default temp path)")
 	jsonOut := fs.Bool("json", false, "output JSON lines per convergence pass")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	resolvedGate := strings.TrimSpace(*gateSocket)
+	if resolvedGate == "auto" {
+		candidate := reconcile.DefaultGateSocketPath()
+		if _, err := os.Stat(candidate); err == nil {
+			resolvedGate = candidate
+			fmt.Fprintf(stderr, "rewit watch: using aapl_gate socket %s\n", resolvedGate)
+		} else {
+			fmt.Fprintf(stderr, "rewit watch: %s not found, falling back to local kqueue\n", candidate)
+			resolvedGate = ""
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -212,7 +225,8 @@ func runWatch(args []string, stdout, stderr io.Writer) error {
 			ColdAfter:     *coldAfter,
 			OrphanTTL:     *orphanTTL,
 		},
-		Debounce: *debounce,
+		Debounce:   *debounce,
+		GateSocket: resolvedGate,
 		OnConverge: func(rep reconcile.Report, err error) {
 			if err != nil {
 				fmt.Fprintf(stderr, "rewit watch: converge error: %v\n", err)

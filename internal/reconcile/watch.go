@@ -20,6 +20,7 @@ import (
 type WatchOptions struct {
 	Converge   Options
 	Debounce   time.Duration // defaults to DefaultDebounce (500ms)
+	GateSocket string        // optional aapl_gate.sock path; when set, replaces local kqueue
 	OnConverge func(rep Report, err error)
 }
 
@@ -42,23 +43,33 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 		debounce = DefaultDebounce
 	}
 
-	kw, err := newKqueueWatcher(watchTargets(absWS))
-	if err != nil {
-		return err
-	}
-
 	edgeCh := make(chan struct{}, 1)
 	var runWG sync.WaitGroup
-	runWG.Add(1)
-	go func() {
-		defer runWG.Done()
-		kw.Run(ctx, edgeCh)
-	}()
-	defer func() {
-		kw.Wake()
-		runWG.Wait()
-		kw.Close()
-	}()
+	var kw *kqueueWatcher
+	if gateSock := strings.TrimSpace(opts.GateSocket); gateSock != "" {
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			RunGateEdgeLoop(ctx, gateSock, edgeCh)
+		}()
+		defer runWG.Wait()
+	} else {
+		var err error
+		kw, err = newKqueueWatcher(watchTargets(absWS))
+		if err != nil {
+			return err
+		}
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			kw.Run(ctx, edgeCh)
+		}()
+		defer func() {
+			kw.Wake()
+			runWG.Wait()
+			kw.Close()
+		}()
+	}
 
 	var (
 		debounceTimer *time.Timer
@@ -107,7 +118,9 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 			armDeadline(rep.NextDeadline)
 		}
 		// Refresh watched FDs in case .rewit/oplog.jsonl or claims.jsonl was created/replaced.
-		kw.Refresh(watchTargets(absWS))
+		if kw != nil {
+			kw.Refresh(watchTargets(absWS))
+		}
 	}
 
 	// Initial Level convergence on startup.
