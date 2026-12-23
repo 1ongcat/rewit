@@ -294,7 +294,7 @@ func installAgentHooks(hooksPath string, force bool) (bool, error) {
 		},
 		"PostToolUse": []map[string]any{
 			{
-				"matcher": "edit_file|write_file|run_command",
+				"matcher": "edit_file|write_file|run_command|call_mcp_tool|term_.*|vtx_.*",
 				"hooks": []map[string]any{
 					{
 						"type":    "command",

@@ -32,7 +32,7 @@ rewit doctor -C /path/to/repo   # 驗證 APFS clonefile(2)、Hooks、difft/ast-g
 
 `rewit init` 預設會將 `.agents/hooks.json` 指向 `rewit hook -inject-context`：
 - **`SessionStart`**：拍下基準快照，並將目前 commit 週期內的狀態、活躍使用者決策（`decisions`）與釘選教訓（`lessons.md`）以 Antigravity `injectSteps` 格式自動注入對話上下文。
-- **`PostToolUse`**：每次 `edit_file`、`write_file` 或 `run_command` 完成後自動記錄因果節點、增量快照與 Tool I/O（回傳 `{}` 不干擾工具輸出）。
+- **`PostToolUse`**：每次 `edit_file`、`write_file`、`run_command` 或 MCP 工具（`call_mcp_tool` / `term_*` / `vtx_*`，含 `geminy` / `vtxse` / `vtxpack` 精簡摘要提取）完成後自動記錄因果節點、增量快照與 Tool I/O（回傳 `{}` 不干擾工具輸出）。
 
 （若需手動參考範本，見 [hooks/hooks.example.json](hooks/hooks.example.json) 與 [hooks/rewit-hook.sh](hooks/rewit-hook.sh)。）
 

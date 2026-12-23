@@ -143,6 +143,8 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		toolOutput = firstRawString(p.ToolOutput, p.ToolOutputSnk, p.ToolResp, p.ToolRespSnk)
 	}
 
+	toolName, toolInput, toolOutput = normalizeHookTool(toolName, toolInput, toolOutput)
+
 	note := eventName
 	if toolName != "" {
 		note = eventName + ":" + toolName

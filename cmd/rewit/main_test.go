@@ -1144,3 +1144,131 @@ func TestCLISearch(t *testing.T) {
 		t.Fatalf("expected lesson hit in JSON output, got %+v", payload)
 	}
 }
+
+func TestCLIHookMCPTimeline(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	// 1. geminy/term_exec via call_mcp_tool
+	geminyPayload, _ := json.Marshal(map[string]any{
+		"cwd":           ws,
+		"hookEventName": "PostToolUse",
+		"toolCall": map[string]any{
+			"id":   "mcp-1",
+			"name": "call_mcp_tool",
+			"args": map[string]any{
+				"ServerName": "geminy",
+				"ToolName":   "term_exec",
+				"Arguments":  map[string]any{"session": "dev", "command": "cargo test"},
+			},
+			"output": map[string]any{
+				"content": []map[string]any{
+					{
+						"type": "text",
+						"text": `{"session_id":"dev","cwd":"/tmp/ws","exit_code":0,"mem_ref":"mem:abc123","output":"all tests passed"}`,
+					},
+				},
+			},
+		},
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(geminyPayload), &out, &errBuf); err != nil {
+		t.Fatalf("geminy hook failed: %v (%s)", err, errBuf.String())
+	}
+	var res1 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res1); err != nil {
+		t.Fatalf("decode geminy hookResult: %v", err)
+	}
+	if res1.Step.Note != "PostToolUse:geminy/term_exec" {
+		t.Fatalf("unexpected geminy note: %q", res1.Step.Note)
+	}
+	if res1.ToolIO == nil || res1.ToolIO.ToolName != "geminy/term_exec" {
+		t.Fatalf("unexpected geminy tool_io: %+v", res1.ToolIO)
+	}
+	if !strings.Contains(res1.ToolIO.Output, "mem:abc123") || !strings.Contains(res1.ToolIO.Output, "dev") {
+		t.Fatalf("expected distilled geminy output, got: %s", res1.ToolIO.Output)
+	}
+
+	// 2. vtxse/vtx_search via call_mcp_tool
+	out.Reset()
+	errBuf.Reset()
+	vtxsePayload, _ := json.Marshal(map[string]any{
+		"cwd":           ws,
+		"hookEventName": "PostToolUse",
+		"toolCall": map[string]any{
+			"id":   "mcp-2",
+			"name": "call_mcp_tool",
+			"args": map[string]any{
+				"ServerName": "vtxse",
+				"ToolName":   "vtx_search",
+				"Arguments":  map[string]any{"query": "apfs clonefile"},
+			},
+			"output": map[string]any{
+				"query": "apfs clonefile",
+				"count": 2,
+				"results": []map[string]any{
+					{"url": "https://example.com/1", "title": "One"},
+					{"url": "https://example.com/2", "title": "Two"},
+				},
+			},
+		},
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(vtxsePayload), &out, &errBuf); err != nil {
+		t.Fatalf("vtxse hook failed: %v (%s)", err, errBuf.String())
+	}
+	var res2 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res2); err != nil {
+		t.Fatalf("decode vtxse hookResult: %v", err)
+	}
+	if res2.Step.Note != "PostToolUse:vtxse/vtx_search" {
+		t.Fatalf("unexpected vtxse note: %q", res2.Step.Note)
+	}
+	if res2.Step.SnapshotID != res1.Step.SnapshotID {
+		t.Fatalf("expected unchanged snapshot reuse: %s vs %s", res1.Step.SnapshotID, res2.Step.SnapshotID)
+	}
+	if res2.ToolIO == nil || !strings.Contains(res2.ToolIO.Output, "https://example.com/1") {
+		t.Fatalf("expected top_urls in vtxse output, got: %+v", res2.ToolIO)
+	}
+
+	// 3. vtxpack/vtx_inspect with image blob omitted
+	out.Reset()
+	errBuf.Reset()
+	hugeBase64 := strings.Repeat("A", 8192)
+	vtxpackPayload, _ := json.Marshal(map[string]any{
+		"cwd":           ws,
+		"hookEventName": "PostToolUse",
+		"toolCall": map[string]any{
+			"id":   "mcp-3",
+			"name": "call_mcp_tool",
+			"args": map[string]any{
+				"ServerName": "vtxpack",
+				"ToolName":   "vtx_inspect",
+				"Arguments":  map[string]any{"url": "http://127.0.0.1:3000"},
+			},
+			"output": map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": `{"url":"http://127.0.0.1:3000","sha256":"deadbeef","report_path":"/tmp/r.png","data":"` + hugeBase64 + `"}`},
+					{"type": "image", "data": hugeBase64, "mimeType": "image/png"},
+				},
+			},
+		},
+	})
+	if err := runWithStdin([]string{"hook", "-json"}, bytes.NewReader(vtxpackPayload), &out, &errBuf); err != nil {
+		t.Fatalf("vtxpack hook failed: %v (%s)", err, errBuf.String())
+	}
+	var res3 hookResult
+	if err := json.Unmarshal(out.Bytes(), &res3); err != nil {
+		t.Fatalf("decode vtxpack hookResult: %v", err)
+	}
+	if res3.Step.Note != "PostToolUse:vtxpack/vtx_inspect" {
+		t.Fatalf("unexpected vtxpack note: %q", res3.Step.Note)
+	}
+	if res3.ToolIO == nil || !strings.Contains(res3.ToolIO.Output, "deadbeef") || !strings.Contains(res3.ToolIO.Output, `"images_omitted":1`) {
+		t.Fatalf("expected distilled vtxpack fingerprint with images_omitted, got: %+v", res3.ToolIO)
+	}
+	if strings.Contains(res3.ToolIO.Output, strings.Repeat("A", 100)) {
+		t.Fatalf("expected base64 blob to be stripped from vtxpack output")
+	}
+}
