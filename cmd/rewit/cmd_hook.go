@@ -6,10 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"rewit/internal/dag"
+	"rewit/internal/reconcile"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
@@ -71,6 +74,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	skipUnchanged := fs.Bool("skip-unchanged", true, "reuse parent snapshot when no files changed")
 	keepFlag := fs.Int("keep", 32, "rolling window: keep at most N newest snapshots (0 disables)")
 	injectCtx := fs.Bool("inject-context", false, "emit Antigravity hook JSON (injectSteps on SessionStart, {} otherwise)")
+	ingestSock := fs.String("ingest-socket", "", "optional AF_UNIX hook ingest socket (rewit watch -hook-socket)")
 	quiet := fs.Bool("quiet", false, "suppress stdout output")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -144,6 +148,22 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 
 	toolName, toolInput, toolOutput = normalizeHookTool(toolName, toolInput, toolOutput)
+
+	if sock := strings.TrimSpace(*ingestSock); sock != "" {
+		if conn, derr := net.DialTimeout("unix", sock, time.Second); derr == nil {
+			evID := firstNonEmpty(toolID, fmt.Sprintf("%s:%d", convID, time.Now().UnixNano()))
+			_ = json.NewEncoder(conn).Encode(reconcile.IngestEvent{
+				EventID:   evID,
+				Scope:     ws,
+				StreamID:  firstNonEmpty(convID, sessionID, "default"),
+				Branch:    *branch,
+				Payload:   eventName + ":" + toolName,
+				Metadata:  map[string]any{"event": eventName, "tool": toolName, "exit": exitCode},
+				Timestamp: time.Now().UTC(),
+			})
+			_ = conn.Close()
+		}
+	}
 
 	note := eventName
 	if toolName != "" {

@@ -146,11 +146,21 @@ func rewriteOplogAtomic(oplogPath string, lines []string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("dag: write temp oplog: %w", writeErr)
 	}
-	// Clear UF_APPEND if set on oplogPath before atomic replacement.
-	_ = xnu.ClearFlags(oplogPath, xnu.FlagAppend)
+	// Preserve UF_APPEND across atomic replacement if it was set on oplogPath.
+	hadAppend := false
+	if flags, err := xnu.GetFlags(oplogPath); err == nil && (flags&xnu.FlagAppend) != 0 {
+		hadAppend = true
+		_ = xnu.ClearFlags(oplogPath, xnu.FlagAppend)
+	}
 	if err := os.Rename(tmpPath, oplogPath); err != nil {
 		_ = os.Remove(tmpPath)
+		if hadAppend {
+			_ = xnu.AddFlags(oplogPath, xnu.FlagAppend)
+		}
 		return fmt.Errorf("dag: replace oplog: %w", err)
+	}
+	if hadAppend {
+		_ = xnu.AddFlags(oplogPath, xnu.FlagAppend)
 	}
 	return nil
 }

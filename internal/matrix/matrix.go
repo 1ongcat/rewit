@@ -46,10 +46,11 @@ type VariantResult struct {
 
 // Report summarizes a parallel counterfactual matrix run.
 type Report struct {
-	Base           dag.StepNode           `json:"base"`
-	Results        []VariantResult        `json:"results"`
-	PromotedBranch string                 `json:"promoted_branch,omitempty"`
-	Reconciled     *truth.ReconcileReport `json:"reconciled,omitempty"`
+	Base             dag.StepNode           `json:"base"`
+	Results          []VariantResult        `json:"results"`
+	PromotedBranch   string                 `json:"promoted_branch,omitempty"`
+	Reconciled       *truth.ReconcileReport `json:"reconciled,omitempty"`
+	RubricComparison *diff.RubricComparison `json:"rubric_comparison,omitempty"`
 }
 
 // Options configures a counterfactual matrix execution.
@@ -64,6 +65,7 @@ type Options struct {
 	Promote     string // "" | "auto" | <label-or-branch>
 	Cleanup     bool
 	Sandbox     SandboxOptions
+	RubricGroup *diff.RubricGroup
 }
 
 // Run executes all variants in parallel on APFS COW forked worktrees.
@@ -128,6 +130,34 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	rep := Report{
 		Base:    opts.BaseNode,
 		Results: results,
+	}
+
+	if opts.RubricGroup != nil {
+		verdicts := make(map[string][]diff.RubricVerdict, len(results))
+		for _, r := range results {
+			var vs []diff.RubricVerdict
+			for _, item := range opts.RubricGroup.Items {
+				pass := r.Error == "" && r.ExitCode == 0
+				reason := fmt.Sprintf("exit=%d", r.ExitCode)
+				switch item.ID {
+				case "has_changes":
+					pass = r.Diff.Summary.Added+r.Diff.Summary.Modified+r.Diff.Summary.Deleted > 0
+					reason = fmt.Sprintf("changes=+%d/~%d/-%d", r.Diff.Summary.Added, r.Diff.Summary.Modified, r.Diff.Summary.Deleted)
+				case "no_error":
+					pass = r.Error == ""
+					reason = r.Error
+				}
+				vs = append(vs, diff.RubricVerdict{
+					RubricID:        item.ID,
+					EvaluatedRubric: item.Description,
+					Verdict:         pass,
+					Reasoning:       reason,
+				})
+			}
+			verdicts[r.Label] = vs
+		}
+		comp := diff.CompareCandidatesByRubric(*opts.RubricGroup, verdicts)
+		rep.RubricComparison = &comp
 	}
 
 	if opts.Promote != "" {

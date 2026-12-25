@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"rewit/internal/xnu"
 )
 
 const (
@@ -384,21 +386,10 @@ func (s *Store) Compress(id string) error {
 		return fmt.Errorf("snapshot: ditto --hfsCompression %s: %w (%s)", id, err, strings.TrimSpace(string(out)))
 	}
 
-	backupDir, err := os.MkdirTemp(s.SnapshotsDir, ".tmp-old-")
-	if err != nil {
-		return fmt.Errorf("snapshot: create backup dir: %w", err)
+	if err := xnu.RenameSwap(tmpDir, snapPath); err != nil {
+		return fmt.Errorf("snapshot: atomic swap compressed %s: %w", id, err)
 	}
-	_ = os.RemoveAll(backupDir)
-
-	if err := os.Rename(snapPath, backupDir); err != nil {
-		return fmt.Errorf("snapshot: stage old %s: %w", id, err)
-	}
-	if err := os.Rename(tmpDir, snapPath); err != nil {
-		_ = os.Rename(backupDir, snapPath)
-		return fmt.Errorf("snapshot: promote compressed %s: %w", id, err)
-	}
-	cleanup = false
-	_ = os.RemoveAll(backupDir)
+	// tmpDir now holds the old uncompressed snapshot; defer removes it.
 	return nil
 }
 

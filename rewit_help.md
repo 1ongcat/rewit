@@ -63,6 +63,8 @@ rewit log -C /path/to/ws -all
 # 輸出因果時間線樹狀圖（預設從最新 checkpoint 起算、純 7-bit ASCII；-all 看全量）
 rewit tree -C /path/to/ws
 rewit tree -C /path/to/ws -format mermaid -o timeline.mmd
+rewit tree -C /path/to/ws -lineage <step_id> -max-hops 4 -max-nodes 1000 -json
+rewit tree -C /path/to/ws -branch-scope main.try_a -include-children
 
 # 時光倒流：還原至指定 step，或一鍵退回最近一個綠燈安全點（保留 .git 與 .rewit）
 rewit rewind -C /path/to/ws <step_id>
@@ -86,8 +88,13 @@ rewit checkpoint -C /path/to/ws -note "post-commit"
 ### Tool I/O 錄影與存根重播（M3）
 
 ```sh
-# 現場執行並錄製指令輸出與 exit code
+# 現場執行並錄製指令輸出與 exit code（支援 4-tuple 級聯快取鍵與故障/延遲模擬注入）
 rewit replay record -C /path/to/ws -step <step_id> -- go test ./...
+rewit replay record -C /path/to/ws -pipeline ci -cache-dir ./internal -- go test ./...
+rewit replay record -C /path/to/ws -inject-latency 200ms -inject-error "HTTP 503" -- curl ...
+
+# 計算 4-tuple 級聯快取鍵（結合 APFS getattrlistbulk 目錄指紋）
+rewit replay cache-key -C /path/to/ws -pipeline ci -cache-dir ./internal -- go test ./...
 
 # 存根重播（不實際執行指令，直接回傳已錄製結果；未命中回傳 ErrStubMiss）
 rewit replay stub -C /path/to/ws -step <step_id> -- go test ./...
@@ -96,30 +103,59 @@ rewit replay stub -C /path/to/ws -step <step_id> -- go test ./...
 rewit replay list -C /path/to/ws -step <step_id>
 ```
 
+### 平行反事實實驗（`rewit try`）與 Typed State Handoff
+
+```sh
+# 平行 APFS COW 分支實驗（支援 macOS Seatbelt 沙盒、斷網隔離、PGID 超時清理與 Shared-Rubric 評分）
+rewit try -C /path/to/ws -seatbelt -deny-network -timeout 30s -rubric rubrics.json -promote auto \
+  -case a="go test ./..." -case b="go test -race ./..."
+
+# 產出跨代理 Typed State Handoff（支援 EventActions 轉交控制與 APFS inline xattr STRUCTURED_PROFILE）
+rewit handoff -C /path/to/ws -transfer-to reviewer -transfer-reason "ready for audit" \
+  -profile-scope dev -profile-schema agent_v1 -profile-set owner=main
+```
+
 ### 平行分支與 Typed Delta 比對（M4）
 
 ```sh
-# 比對兩個 step_id 或分支名稱的檔案差異與 Tool I/O 變化
+# 比對兩個 step_id 或分支名稱的檔案差異、Tool I/O 變化與確定性 Trajectory 指標
 rewit diff -C /path/to/ws main alt
 
 # 啟用 difft 結構化語法比對並以 JSON 輸出（供 Typed State Handoff 使用）
 rewit diff -C /path/to/ws -structural -json <left_step_or_branch> <right_step_or_branch>
 ```
 
+### 混合檢索與 26 類 Loss Pattern Taxonomy（Search）
+
+```sh
+# 混合關鍵字/語意檢索（支援 DNF filter_groups：多個 -filter-group 為 OR，群內逗號為 AND）
+rewit search -C /path/to/ws -filter-group "branch=main,kind=lesson" -filter-group "kind=decision" "clonefile"
+
+# 列出或依 26 類標準化 Loss Pattern Taxonomy 過濾教訓
+rewit search -C /path/to/ws -loss-patterns
+rewit search -C /path/to/ws -loss-pattern "Tool Failure"
+```
+
 ### 記憶失效標記與快照 GC（M5）
 
 ```sh
-# 綁定一條記憶／斷言至特定步驟（可加 -evidence 綁定檔案雜湊、-pin 跨 commit 保留為永久教訓）
+# 綁定一條記憶／斷言至特定步驟（可加 -evidence 綁定檔案雜湊、-pin 跨 commit 保留、-loss-pattern 標記 26 類失敗模式）
 rewit truth add -C /path/to/ws -step <step_id> -evidence auth.go,config.go -summary "API auth passes integration test"
-rewit truth add -C /path/to/ws -pin -tags macos,apfs -summary "clonefile requires same APFS volume"
+rewit truth add -C /path/to/ws -pin -tags macos,apfs -loss-pattern "Tool Failure" -summary "clonefile requires same APFS volume"
+
+# 不可變 MemoryRevision 修訂、Tombstone 刪除（48h 恢復窗）、精準回滾與歷史查詢
+rewit truth revise -C /path/to/ws -id <claim_id> -summary "updated fact" -exact-match
+rewit truth delete -C /path/to/ws -id <claim_id> -reason "superseded" -retention 48h
+rewit truth rollback -C /path/to/ws -id <claim_id> -rev <revision_id>
+rewit truth history -C /path/to/ws -id <claim_id>
 
 # 釘選／解除釘選既有斷言，或匯出所有有效教訓（同步至 .rewit/lessons.md）
 rewit truth pin -C /path/to/ws <claim_id>
 rewit truth unpin -C /path/to/ws <claim_id>
 rewit truth lessons -C /path/to/ws
 
-# 沿目前主線因果鏈自動更新 active / stale / superseded 狀態
-rewit truth reconcile -C /path/to/ws
+# 沿目前主線因果鏈自動更新 active / stale / superseded 狀態（-drift-threshold >1 啟用多版本防震盪）
+rewit truth reconcile -C /path/to/ws -drift-threshold 2
 
 # 檢視斷言清單（可加 -status active|stale|superseded 或 -pinned）
 rewit truth list -C /path/to/ws -pinned
@@ -140,21 +176,23 @@ rewit snapshot archive -C /path/to/ws <snapshot_id> out.aar   # 封存為 Apple 
 ### `agy-pcp` 遙測與 Token 歸因（Trace）
 
 ```sh
-# 關聯目前 commit 週期內的因果步驟與 agy-pcp telemetry.jsonl（token、LCP 快取命中率、prefix_drift）
+# 關聯目前 commit 週期內的因果步驟與 agy-pcp telemetry.jsonl（支援 OTel AgentData 與 ExperimentRun 三分法匯出）
 rewit trace -C /path/to/ws
 rewit trace -C /path/to/ws -step <step_id> -json
+rewit trace -C /path/to/ws -format agent-data
+rewit trace -C /path/to/ws -format experiment
 rewit trace -C /path/to/ws -log ~/.local/state/agy-pcp/telemetry/telemetry.jsonl -all
 ```
 
 ### 背景狀態收斂（Edge 喚醒 ＋ Level 收斂 ＋ Precise Deadline）
 
 ```sh
-# 單次冪等收斂（truth/evidence 校對、lessons.md 同步、孤兒 tmp 清理、冷快照 APFS 透明壓縮）
+# 單次冪等收斂（truth/evidence 校對、lessons.md 同步、孤兒 tmp 清理、冷快照壓縮、48h tombstone GC、非破壞壓縮規劃、E-core QoS）
 rewit converge -C /path/to/ws
-rewit converge -C /path/to/ws -cold-after 30m -orphan-ttl 10m -dry-run
+rewit converge -C /path/to/ws -cold-after 30m -orphan-ttl 10m -bg-qos -compact-tokens 4000 -compact-retain 8 -dry-run
 
-# 啟動零輪詢背景收斂器（kqueue VNODE Edge 喚醒 + debounce + 單一精準 deadline 計時器）
-rewit watch -C /path/to/ws -debounce 500ms -cold-after 30m -keep 32
+# 啟動零輪詢背景收斂器（kqueue VNODE/USER Edge 喚醒 + debounce + 單一精準 deadline + AF_UNIX LOCAL_PEERPID hook 攝取）
+rewit watch -C /path/to/ws -debounce 500ms -cold-after 30m -keep 32 -hook-socket /tmp/rewit-hook.sock
 ```
 
 ### MCP Server（Agent 直接整合）

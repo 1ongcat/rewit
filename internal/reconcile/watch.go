@@ -17,10 +17,12 @@ import (
 // WatchOptions configures the Edge-triggered (kqueue) + Level-triggered +
 // Precise Deadline reconciliation loop.
 type WatchOptions struct {
-	Converge   Options
-	Debounce   time.Duration // defaults to DefaultDebounce (500ms)
-	GateSocket string        // optional aapl_gate.sock path; when set, replaces local kqueue
-	OnConverge func(rep Report, err error)
+	Converge     Options
+	Debounce     time.Duration // defaults to DefaultDebounce (500ms)
+	GateSocket   string        // optional aapl_gate.sock path; when set, replaces local kqueue
+	HookSocket   string        // optional AF_UNIX socket for LOCAL_PEERPID-verified IngestEvents
+	IngestConfig IngestConfig  // batching/overlap config when HookSocket is set
+	OnConverge   func(rep Report, err error)
 }
 
 // Watch runs an Edge-triggered kqueue VNODE watcher paired with Level-triggered
@@ -67,6 +69,24 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 			kw.Wake()
 			runWG.Wait()
 			kw.Close()
+		}()
+	}
+
+	if hookSock := strings.TrimSpace(opts.HookSocket); hookSock != "" {
+		ingestBuf := NewIngestBuffer(opts.IngestConfig, func(_ IngestWindow) {
+			select {
+			case edgeCh <- struct{}{}:
+			default:
+			}
+		})
+		runWG.Add(2)
+		go func() {
+			defer runWG.Done()
+			_ = ServeHookSocket(ctx, hookSock, ingestBuf)
+		}()
+		go func() {
+			defer runWG.Done()
+			_ = ingestBuf.RunKqueueTimerLoop(ctx, time.Second)
 		}()
 	}
 

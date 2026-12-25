@@ -57,6 +57,7 @@ type Pack struct {
 	ActiveClaims []truth.Claim        `json:"active_claims,omitempty"`
 	Decisions    []dag.DecisionRecord `json:"decisions,omitempty"`
 	Actions      *EventActions        `json:"actions,omitempty"`
+	Profile      map[string]string    `json:"profile,omitempty"`
 	GeneratedAt  time.Time            `json:"generated_at"`
 }
 
@@ -70,6 +71,8 @@ type BuildOptions struct {
 	TruthStore     *truth.FileStore
 	Ignore         map[string]bool
 	WithStructural bool
+	Actions        *EventActions
+	Profile        map[string]string
 }
 
 // Build constructs a typed state handoff Pack from BaseNode to TargetNode.
@@ -118,6 +121,14 @@ func Build(ctx context.Context, opts BuildOptions) (Pack, error) {
 		}}
 	}
 
+	actions := opts.Actions
+	if actions != nil && len(actions.ArtifactDelta) == 0 && len(td.Files) > 0 {
+		actions.ArtifactDelta = make(map[string]string, len(td.Files))
+		for _, f := range td.Files {
+			actions.ArtifactDelta[f.Path] = opts.TargetNode.SnapshotID
+		}
+	}
+
 	return Pack{
 		Base: NodeRef{
 			NodeID:     opts.BaseNode.ID,
@@ -140,6 +151,8 @@ func Build(ctx context.Context, opts BuildOptions) (Pack, error) {
 		FailedTools:  td.FailedTools,
 		ActiveClaims: activeClaims,
 		Decisions:    decisions,
+		Actions:      actions,
+		Profile:      opts.Profile,
 		GeneratedAt:  time.Now().UTC(),
 	}, nil
 }

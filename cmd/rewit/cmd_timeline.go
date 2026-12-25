@@ -319,6 +319,12 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 	ws := fs.String("C", ".", "workspace directory")
 	format := fs.String("format", "ascii", "tree format: ascii | mermaid")
 	all := fs.Bool("all", false, "render full history instead of starting from latest checkpoint")
+	lineageRef := fs.String("lineage", "", "query bounded causal lineage subgraph starting from step ID or branch")
+	maxHops := fs.Int("max-hops", 0, "max BFS hops for -lineage subgraph (0 = unbounded)")
+	maxNodes := fs.Int("max-nodes", dag.DefaultMaxLineageNodes, "hard node cap for -lineage subgraph")
+	branchScope := fs.String("branch-scope", "", "filter nodes by dot-separated branch scope (e.g. main.try_a)")
+	includeChildren := fs.Bool("include-children", true, "include nested dot-separated child branches in -branch-scope")
+	jsonOut := fs.Bool("json", false, "output JSON (for -lineage or -branch-scope)")
 	outFile := fs.String("o", "", "optional output file path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -328,6 +334,49 @@ func runTree(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	if *lineageRef != "" || *maxHops > 0 {
+		startID := *lineageRef
+		if startID == "" {
+			if head, ok := dagStore.Head(); ok {
+				startID = head.ID
+			}
+		} else if n, err := resolveNodeRef(dagStore, startID); err == nil {
+			startID = n.ID
+		}
+		if startID == "" {
+			return fmt.Errorf("rewit tree: no start node for lineage query")
+		}
+		sub, err := dagStore.QueryLineageSubgraph(startID, *maxHops, *maxNodes)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(sub)
+		}
+		fmt.Fprintf(stdout, "lineage root=%s hops=%d nodes=%d edges=%d\n", sub.RootID, sub.HopsWalked, len(sub.Nodes), len(sub.Edges))
+		for _, n := range sub.Nodes {
+			fmt.Fprintf(stdout, "  %s\tbranch=%s\tartifact=%s\texec=%s\t%s\n", n.ID, n.Branch, n.ArtifactState, n.ExecutionState, n.Note)
+		}
+		for _, e := range sub.Edges {
+			fmt.Fprintf(stdout, "  %s -[%s]-> %s\n", e.ExecutionID, e.Type, e.ArtifactID)
+		}
+		return nil
+	}
+
+	if *branchScope != "" {
+		nodes := dagStore.NodesInBranchScope(*branchScope, *includeChildren)
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(nodes)
+		}
+		parent := dag.ParentBranch(*branchScope)
+		fmt.Fprintf(stdout, "branch_scope=%s parent=%q include_children=%v count=%d\n", *branchScope, parent, *includeChildren, len(nodes))
+		for _, n := range nodes {
+			fmt.Fprintf(stdout, "  %s\tbranch=%s\tsnapshot=%s\t%s\n", n.ID, n.Branch, n.SnapshotID, n.Note)
+		}
+		return nil
+	}
+
 	var rootID string
 	if !*all {
 		rootID = dagStore.LatestCheckpointID()

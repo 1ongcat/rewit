@@ -32,13 +32,15 @@ const (
 
 // Options configures a single Level-triggered convergence pass.
 type Options struct {
-	Workspace     string
-	Now           time.Time     // optional; defaults to time.Now().UTC()
-	KeepSnapshots int           // 0 disables rolling snapshot pruning
-	ColdAfter     time.Duration // <=0 disables transparent APFS cold compression
-	OrphanTTL     time.Duration // <=0 disables .rewit/tmp orphan cleanup
-	DryRun        bool
-	BackgroundQoS bool // when true, applies XNU PRIO_DARWIN_BG + IOPOL_THROTTLE (E-core)
+	Workspace             string
+	Now                   time.Time     // optional; defaults to time.Now().UTC()
+	KeepSnapshots         int           // 0 disables rolling snapshot pruning
+	ColdAfter             time.Duration // <=0 disables transparent APFS cold compression
+	OrphanTTL             time.Duration // <=0 disables .rewit/tmp orphan cleanup
+	DryRun                bool
+	BackgroundQoS         bool // when true, applies XNU PRIO_DARWIN_BG + IOPOL_THROTTLE (E-core)
+	CompactTokenThreshold int  // >0 enables non-destructive token-based compaction planning
+	CompactRetentionSize  int  // tail events retained verbatim during compaction
 }
 
 // Report summarizes all actions taken by a single Level convergence pass,
@@ -53,6 +55,7 @@ type Report struct {
 	PrunedSnapshots     []string               `json:"pruned_snapshots,omitempty"`
 	CompressedSnapshots []string               `json:"compressed_snapshots,omitempty"`
 	PurgedTombstones    []string               `json:"purged_tombstones,omitempty"`
+	Compaction          *CompactionPlan        `json:"compaction,omitempty"`
 	NextDeadline        *time.Time             `json:"next_deadline,omitempty"`
 }
 
@@ -213,6 +216,25 @@ func Converge(ctx context.Context, opts Options) (Report, error) {
 			} else {
 				rep.PurgedTombstones = tRep.Purged
 			}
+		}
+	}
+
+	if opts.CompactTokenThreshold > 0 {
+		if nodes, err := dagStore.Log(""); err == nil && len(nodes) > 0 {
+			evs := make([]IngestEvent, 0, len(nodes))
+			for _, n := range nodes {
+				evs = append(evs, IngestEvent{
+					EventID:   n.ID,
+					Scope:     absWS,
+					StreamID:  n.Branch,
+					Branch:    n.Branch,
+					Payload:   n.Note,
+					Tokens:    len(n.Note)/4 + 16,
+					Timestamp: n.CreatedAt,
+				})
+			}
+			plan := PlanCompaction(evs, opts.CompactTokenThreshold, opts.CompactRetentionSize)
+			rep.Compaction = &plan
 		}
 	}
 

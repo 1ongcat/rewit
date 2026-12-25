@@ -65,16 +65,17 @@ type Summary struct {
 
 // TimelineDiff compares two causal nodes across filesystem and tool I/O state.
 type TimelineDiff struct {
-	LeftNodeID      string          `json:"left_node_id"`
-	RightNodeID     string          `json:"right_node_id"`
-	LeftBranch      string          `json:"left_branch,omitempty"`
-	RightBranch     string          `json:"right_branch,omitempty"`
-	LeftSnapshotID  string          `json:"left_snapshot_id,omitempty"`
-	RightSnapshotID string          `json:"right_snapshot_id,omitempty"`
-	Files           []FileDelta     `json:"files,omitempty"`
-	ToolChanges     []ToolIODelta   `json:"tool_changes,omitempty"`
-	FailedTools     []replay.ToolIO `json:"failed_tools,omitempty"`
-	Summary         Summary         `json:"summary"`
+	LeftNodeID      string             `json:"left_node_id"`
+	RightNodeID     string             `json:"right_node_id"`
+	LeftBranch      string             `json:"left_branch,omitempty"`
+	RightBranch     string             `json:"right_branch,omitempty"`
+	LeftSnapshotID  string             `json:"left_snapshot_id,omitempty"`
+	RightSnapshotID string             `json:"right_snapshot_id,omitempty"`
+	Files           []FileDelta        `json:"files,omitempty"`
+	ToolChanges     []ToolIODelta      `json:"tool_changes,omitempty"`
+	FailedTools     []replay.ToolIO    `json:"failed_tools,omitempty"`
+	Trajectory      *TrajectoryMetrics `json:"trajectory,omitempty"`
+	Summary         Summary            `json:"summary"`
 }
 
 type fileEntry struct {
@@ -253,9 +254,24 @@ func CompareNodes(
 			}
 		}
 		out.Summary.FailedTools = len(out.FailedTools)
+		if len(leftIO) > 0 || len(rightIO) > 0 {
+			m := EvaluateTrajectory(toolIOToTrajectory(rightIO), toolIOToTrajectory(leftIO))
+			out.Trajectory = &m
+		}
 	}
 
 	return out, nil
+}
+
+func toolIOToTrajectory(entries []replay.ToolIO) Trajectory {
+	calls := make([]ToolCall, 0, len(entries))
+	for _, e := range entries {
+		calls = append(calls, ToolCall{
+			ToolName:  e.ToolName,
+			ToolInput: map[string]any{"input": e.Input},
+		})
+	}
+	return Trajectory{ToolCalls: calls}
 }
 
 func toolKey(rec replay.ToolIO) string {

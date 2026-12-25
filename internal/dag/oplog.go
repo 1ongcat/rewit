@@ -87,8 +87,22 @@ func (s *FileStore) writeEntry(entry OplogEntry) error {
 			_ = f.Close()
 			return fmt.Errorf("dag: barrier fsync oplog: %w", err)
 		}
-		return f.Close()
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if os.Getenv("REWIT_ENFORCE_APPEND_ONLY") == "1" {
+			_ = xnu.AddFlags(s.OplogPath, xnu.FlagAppend)
+		}
+		return nil
 	})
+}
+
+// SetAppendOnly toggles APFS UF_APPEND kernel protection on oplog.jsonl.
+func (s *FileStore) SetAppendOnly(enabled bool) error {
+	if enabled {
+		return xnu.AddFlags(s.OplogPath, xnu.FlagAppend)
+	}
+	return xnu.ClearFlags(s.OplogPath, xnu.FlagAppend)
 }
 
 func (s *FileStore) applyEntry(entry OplogEntry) {

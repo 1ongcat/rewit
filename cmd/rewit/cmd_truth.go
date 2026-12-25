@@ -6,15 +6,17 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"rewit/internal/dag"
+	"rewit/internal/search"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
 )
 
 func runTruth(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprintln(stdout, "usage: rewit truth <add|list|pin|unpin|lessons|reconcile|gc> [flags]")
+		fmt.Fprintln(stdout, "usage: rewit truth <add|revise|delete|rollback|history|list|pin|unpin|lessons|reconcile|gc> [flags]")
 		return nil
 	}
 
@@ -22,7 +24,13 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("truth "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ws := fs.String("C", ".", "workspace directory")
-	idFlag := fs.String("id", "", "claim ID (for pin/unpin)")
+	idFlag := fs.String("id", "", "claim ID (for pin/unpin/revise/delete/rollback/history)")
+	revID := fs.String("rev", "", "target revision ID (for rollback)")
+	reason := fs.String("reason", "", "reason for revision or deletion")
+	branchFlag := fs.String("branch", "", "branch provenance override (for revise)")
+	exactMatch := fs.Bool("exact-match", false, "enforce REQUIRE_EXACT_MATCH provenance check on revise")
+	retention := fs.Duration("retention", truth.DefaultTombstoneRetention, "tombstone retention window (for delete)")
+	driftThreshold := fs.Int("drift-threshold", 1, "consecutive drift observations required before marking stale")
 	stepID := fs.String("step", "", "step ID")
 	snapID := fs.String("snapshot", "", "snapshot ID")
 	summary := fs.String("summary", "", "claim summary")
@@ -31,6 +39,7 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 	pin := fs.Bool("pin", false, "pin claim so it persists across commits and rewinds")
 	pinnedOnly := fs.Bool("pinned", false, "list only pinned claims")
 	tagsFlag := fs.String("tags", "", "comma-separated tags for claim")
+	lossPattern := fs.String("loss-pattern", "", "optional standardized Loss Pattern Taxonomy label (validated against 26 classes)")
 	evidenceFlag := fs.String("evidence", "", "comma-separated workspace-relative file paths backing this claim")
 	headID := fs.String("head", "", "head step ID for reconcile")
 	activeOnly := fs.Bool("active-only", false, "GC snapshots unreachable from active branch")
@@ -80,18 +89,28 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 				return err
 			}
 		}
+		tags := splitCSV(*tagsFlag)
+		if *lossPattern != "" {
+			if !search.IsValidLossPattern(search.LossPattern(*lossPattern)) {
+				return fmt.Errorf("rewit truth add: unknown -loss-pattern %q", *lossPattern)
+			}
+			tags = append(tags, *lossPattern)
+		}
 		claim, err := truthStore.Add(truth.Claim{
 			StepID:       targetStep,
 			SnapshotID:   targetSnap,
 			Branch:       targetBranch,
 			Summary:      *summary,
 			Pinned:       *pin,
-			Tags:         splitCSV(*tagsFlag),
+			Tags:         tags,
 			Evidence:     evidence,
 			SupersedesID: *supersedes,
 		})
 		if err != nil {
 			return err
+		}
+		if revStore, rerr := truth.NewRevisionStore(*ws); rerr == nil {
+			_, _ = revStore.RecordCreate(claim.ID, claim.Summary, claim.Branch, nil, nil)
 		}
 		if claim.Pinned {
 			if _, _, err := truthStore.SyncLessonsFile(*ws); err != nil {
@@ -106,6 +125,103 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 			pinLabel = "\tpinned=true"
 		}
 		fmt.Fprintf(stdout, "%s\tstatus=%s\tstep=%s%s\t%s\n", claim.ID, claim.Status, claim.StepID, pinLabel, claim.Summary)
+		return nil
+
+	case "revise":
+		targetID := *idFlag
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = fs.Arg(0)
+		}
+		if targetID == "" || strings.TrimSpace(*summary) == "" {
+			return fmt.Errorf("rewit truth revise: -id and -summary are required")
+		}
+		revStore, err := truth.NewRevisionStore(*ws)
+		if err != nil {
+			return err
+		}
+		branch := *branchFlag
+		if branch == "" {
+			if dagStore, derr := dag.NewFileStore(*ws); derr == nil {
+				_, branch = dagStore.Branches()
+			}
+		}
+		strategy := truth.MergeDefault
+		if *exactMatch {
+			strategy = truth.MergeRequireExactMatch
+		}
+		rev, err := revStore.RecordUpdate(targetID, *summary, *reason, branch, nil, nil, strategy)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(rev)
+		}
+		fmt.Fprintf(stdout, "%s\trev=%s\tprev=%s\tbranch=%s\t%s\n", rev.ClaimID, rev.RevisionID, rev.PreviousRevision, rev.Branch, rev.Fact)
+		return nil
+
+	case "delete":
+		targetID := *idFlag
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = fs.Arg(0)
+		}
+		if targetID == "" {
+			return fmt.Errorf("rewit truth delete: -id is required")
+		}
+		revStore, err := truth.NewRevisionStore(*ws)
+		if err != nil {
+			return err
+		}
+		rev, err := revStore.RecordDelete(targetID, *reason, *retention)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(rev)
+		}
+		fmt.Fprintf(stdout, "%s\ttombstone=%s\texpires=%s\n", rev.ClaimID, rev.RevisionID, rev.ExpiresAt.Format(time.RFC3339))
+		return nil
+
+	case "rollback":
+		targetID := *idFlag
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = fs.Arg(0)
+		}
+		if targetID == "" || *revID == "" {
+			return fmt.Errorf("rewit truth rollback: -id and -rev are required")
+		}
+		revStore, err := truth.NewRevisionStore(*ws)
+		if err != nil {
+			return err
+		}
+		rev, err := revStore.Rollback(targetID, *revID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(rev)
+		}
+		fmt.Fprintf(stdout, "%s\trolled_back_to=%s\trev=%s\t%s\n", rev.ClaimID, *revID, rev.RevisionID, rev.Fact)
+		return nil
+
+	case "history":
+		targetID := *idFlag
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = fs.Arg(0)
+		}
+		if targetID == "" {
+			return fmt.Errorf("rewit truth history: -id is required")
+		}
+		revStore, err := truth.NewRevisionStore(*ws)
+		if err != nil {
+			return err
+		}
+		hist := revStore.History(targetID)
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(hist)
+		}
+		for _, r := range hist {
+			fmt.Fprintf(stdout, "%s\t[%s]\tbranch=%s\tprev=%s\t%s\n", r.RevisionID, r.Action, r.Branch, r.PreviousRevision, r.Fact)
+		}
 		return nil
 
 	case "pin", "unpin":
@@ -180,6 +296,13 @@ func runTruth(args []string, stdout, stderr io.Writer) error {
 		rep, err := truthStore.ReconcileWithSnapshots(dagStore, snapStore, *headID)
 		if err != nil {
 			return err
+		}
+		if *driftThreshold > 1 {
+			if revStore, rerr := truth.NewRevisionStore(*ws); rerr == nil {
+				for claimID := range rep.DriftedPaths {
+					_ = revStore.ObserveDrift(claimID, true, *driftThreshold)
+				}
+			}
 		}
 		if *jsonOut {
 			return json.NewEncoder(stdout).Encode(rep)

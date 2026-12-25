@@ -90,6 +90,12 @@ func (s *FileStore) AppendNode(node StepNode) (StepNode, error) {
 	if node.CreatedAt.IsZero() {
 		node.CreatedAt = time.Now().UTC()
 	}
+	if node.ArtifactState == "" {
+		node.ArtifactState = ArtifactLive
+	}
+	if node.ExecutionState == "" {
+		node.ExecutionState = ExecutionComplete
+	}
 	normDecision, err := normalizeDecision(node.Decision, node.CreatedAt)
 	if err != nil {
 		return StepNode{}, err

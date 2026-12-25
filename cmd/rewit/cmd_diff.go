@@ -74,6 +74,11 @@ func runDiff(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "summary: +%d ~%d -%d files, %d tool deltas, %d failed tools\n",
 		td.Summary.Added, td.Summary.Modified, td.Summary.Deleted, td.Summary.ToolDeltas, td.Summary.FailedTools)
+	if td.Trajectory != nil {
+		fmt.Fprintf(stdout, "trajectory: exact=%.2f in_order=%.2f any_order=%.2f precision=%.2f recall=%.2f\n",
+			td.Trajectory.ExactMatch, td.Trajectory.InOrderMatch, td.Trajectory.AnyOrderMatch,
+			td.Trajectory.Precision, td.Trajectory.Recall)
+	}
 	return nil
 }
 
@@ -87,6 +92,13 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
 	format := fs.String("format", "markdown", "output format: markdown | json")
 	jsonOut := fs.Bool("json", false, "output JSON (shorthand for -format json)")
+	transferTo := fs.String("transfer-to", "", "target agent ID for EventActions.TransferToAgent")
+	transferReason := fs.String("transfer-reason", "", "reason for agent transfer")
+	escalate := fs.Bool("escalate", false, "set EventActions.Escalate=true")
+	profileScope := fs.String("profile-scope", "", "STRUCTURED_PROFILE scope (APFS xattr store)")
+	profileSchema := fs.String("profile-schema", "", "STRUCTURED_PROFILE schema ID")
+	var profileSets stringSliceFlag
+	fs.Var(&profileSets, "profile-set", "set STRUCTURED_PROFILE field as key=value (repeatable)")
 	outFile := fs.String("o", "", "optional output file path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -136,6 +148,36 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	var actions *handoff.EventActions
+	if *transferTo != "" || *transferReason != "" || *escalate {
+		actions = &handoff.EventActions{
+			TransferToAgent: *transferTo,
+			TransferReason:  *transferReason,
+			Escalate:        *escalate,
+		}
+	}
+
+	var profile map[string]string
+	if *profileScope != "" && *profileSchema != "" {
+		pStore, err := handoff.NewStructuredProfileStore(*ws)
+		if err != nil {
+			return err
+		}
+		for _, kv := range profileSets {
+			parts := strings.SplitN(kv, "=", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+				return fmt.Errorf("rewit handoff: invalid -profile-set %q (expected key=value)", kv)
+			}
+			if err := pStore.SetField(*profileScope, *profileSchema, strings.TrimSpace(parts[0]), parts[1]); err != nil {
+				return err
+			}
+		}
+		profile, err = pStore.RetrieveProfile(*profileScope, *profileSchema)
+		if err != nil {
+			return err
+		}
+	}
+
 	pack, err := handoff.Build(context.Background(), handoff.BuildOptions{
 		BaseNode:       baseNode,
 		TargetNode:     targetNode,
@@ -145,6 +187,8 @@ func runHandoff(args []string, stdout, stderr io.Writer) error {
 		TruthStore:     truthStore,
 		Ignore:         parseOptions(*ignoreFlag).Ignore,
 		WithStructural: *structural,
+		Actions:        actions,
+		Profile:        profile,
 	})
 	if err != nil {
 		return err
