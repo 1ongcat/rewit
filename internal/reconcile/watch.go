@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -159,11 +158,14 @@ func watchTargets(absWS string) []string {
 	}
 }
 
+const (
+	kqueueWakeIdent  uint64 = 1
+	kqueueFlushIdent uint64 = 2
+)
+
 type kqueueWatcher struct {
 	mu      sync.Mutex
 	kq      int
-	wakeR   *os.File
-	wakeW   *os.File
 	watched map[string]int // path -> fd
 	closed  bool
 }
@@ -173,28 +175,28 @@ func newKqueueWatcher(paths []string) (*kqueueWatcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reconcile: kqueue: %w", err)
 	}
-	wakeR, wakeW, err := os.Pipe()
-	if err != nil {
-		_ = unix.Close(kq)
-		return nil, fmt.Errorf("reconcile: wake pipe: %w", err)
-	}
 
 	kw := &kqueueWatcher{
 		kq:      kq,
-		wakeR:   wakeR,
-		wakeW:   wakeW,
 		watched: make(map[string]int),
 	}
 
-	// Register wake pipe for instant cancellation without polling.
-	wakeEv := []unix.Kevent_t{{
-		Ident:  uint64(wakeR.Fd()),
-		Filter: unix.EVFILT_READ,
-		Flags:  unix.EV_ADD | unix.EV_CLEAR,
-	}}
-	if _, err := unix.Kevent(kq, wakeEv, nil, nil); err != nil {
+	// Register EVFILT_USER events for zero-FD wakeup and force_flush triggering.
+	userEvs := []unix.Kevent_t{
+		{
+			Ident:  kqueueWakeIdent,
+			Filter: unix.EVFILT_USER,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+		},
+		{
+			Ident:  kqueueFlushIdent,
+			Filter: unix.EVFILT_USER,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+		},
+	}
+	if _, err := unix.Kevent(kq, userEvs, nil, nil); err != nil {
 		kw.Close()
-		return nil, fmt.Errorf("reconcile: register wake pipe: %w", err)
+		return nil, fmt.Errorf("reconcile: register EVFILT_USER: %w", err)
 	}
 
 	kw.Refresh(paths)
@@ -241,23 +243,41 @@ func (kw *kqueueWatcher) Refresh(paths []string) {
 	}
 }
 
-// Wake interrupts a blocking Kevent call via the wake pipe.
+// Wake interrupts a blocking Kevent call via EVFILT_USER NOTE_TRIGGER.
 func (kw *kqueueWatcher) Wake() {
 	kw.mu.Lock()
-	if !kw.closed && kw.wakeW != nil {
-		_, _ = kw.wakeW.Write([]byte{1})
+	if !kw.closed && kw.kq > 0 {
+		ev := []unix.Kevent_t{{
+			Ident:  kqueueWakeIdent,
+			Filter: unix.EVFILT_USER,
+			Fflags: unix.NOTE_TRIGGER,
+		}}
+		_, _ = unix.Kevent(kw.kq, ev, nil, nil)
+	}
+	kw.mu.Unlock()
+}
+
+// TriggerForceFlush wakes the kqueue loop to emit an immediate edge signal.
+func (kw *kqueueWatcher) TriggerForceFlush() {
+	kw.mu.Lock()
+	if !kw.closed && kw.kq > 0 {
+		ev := []unix.Kevent_t{{
+			Ident:  kqueueFlushIdent,
+			Filter: unix.EVFILT_USER,
+			Fflags: unix.NOTE_TRIGGER,
+		}}
+		_, _ = unix.Kevent(kw.kq, ev, nil, nil)
 	}
 	kw.mu.Unlock()
 }
 
 func (kw *kqueueWatcher) Run(ctx context.Context, edgeCh chan<- struct{}) {
 	kw.mu.Lock()
-	if kw.closed || kw.wakeR == nil || kw.kq <= 0 {
+	if kw.closed || kw.kq <= 0 {
 		kw.mu.Unlock()
 		return
 	}
 	kq := kw.kq
-	wakeFD := uint64(kw.wakeR.Fd())
 	kw.mu.Unlock()
 
 	go func() {
@@ -275,17 +295,17 @@ func (kw *kqueueWatcher) Run(ctx context.Context, edgeCh chan<- struct{}) {
 			}
 			return
 		}
-		var gotVnode bool
+		var gotEdge bool
 		for i := 0; i < n; i++ {
 			ev := events[i]
-			if ev.Filter == unix.EVFILT_READ && ev.Ident == wakeFD {
+			if ev.Filter == unix.EVFILT_USER && ev.Ident == kqueueWakeIdent {
 				return
 			}
-			if ev.Filter == unix.EVFILT_VNODE {
-				gotVnode = true
+			if ev.Filter == unix.EVFILT_VNODE || (ev.Filter == unix.EVFILT_USER && ev.Ident == kqueueFlushIdent) {
+				gotEdge = true
 			}
 		}
-		if gotVnode {
+		if gotEdge {
 			select {
 			case edgeCh <- struct{}{}:
 			default:
@@ -301,18 +321,17 @@ func (kw *kqueueWatcher) Close() {
 		return
 	}
 	kw.closed = true
-	if kw.wakeW != nil {
-		_, _ = kw.wakeW.Write([]byte{1})
-		_ = kw.wakeW.Close()
-		kw.wakeW = nil
+	if kw.kq > 0 {
+		ev := []unix.Kevent_t{{
+			Ident:  kqueueWakeIdent,
+			Filter: unix.EVFILT_USER,
+			Fflags: unix.NOTE_TRIGGER,
+		}}
+		_, _ = unix.Kevent(kw.kq, ev, nil, nil)
 	}
 	for p, fd := range kw.watched {
 		_ = unix.Close(fd)
 		delete(kw.watched, p)
-	}
-	if kw.wakeR != nil {
-		_ = kw.wakeR.Close()
-		kw.wakeR = nil
 	}
 	if kw.kq > 0 {
 		_ = unix.Close(kw.kq)

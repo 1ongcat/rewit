@@ -16,6 +16,7 @@ import (
 	"rewit/internal/dag"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
+	"rewit/internal/xnu"
 )
 
 const (
@@ -37,6 +38,7 @@ type Options struct {
 	ColdAfter     time.Duration // <=0 disables transparent APFS cold compression
 	OrphanTTL     time.Duration // <=0 disables .rewit/tmp orphan cleanup
 	DryRun        bool
+	BackgroundQoS bool // when true, applies XNU PRIO_DARWIN_BG + IOPOL_THROTTLE (E-core)
 }
 
 // Report summarizes all actions taken by a single Level convergence pass,
@@ -50,6 +52,7 @@ type Report struct {
 	CleanedOrphans      []string               `json:"cleaned_orphans,omitempty"`
 	PrunedSnapshots     []string               `json:"pruned_snapshots,omitempty"`
 	CompressedSnapshots []string               `json:"compressed_snapshots,omitempty"`
+	PurgedTombstones    []string               `json:"purged_tombstones,omitempty"`
 	NextDeadline        *time.Time             `json:"next_deadline,omitempty"`
 }
 
@@ -58,7 +61,7 @@ func (r Report) Changed() bool {
 	if r.Reconciled != nil && len(r.Reconciled.UpdatedIDs) > 0 {
 		return true
 	}
-	return len(r.CleanedOrphans) > 0 || len(r.PrunedSnapshots) > 0 || len(r.CompressedSnapshots) > 0
+	return len(r.CleanedOrphans) > 0 || len(r.PrunedSnapshots) > 0 || len(r.CompressedSnapshots) > 0 || len(r.PurgedTombstones) > 0
 }
 
 // Converge performs a full, idempotent Level-triggered state reconciliation on
@@ -66,6 +69,11 @@ func (r Report) Changed() bool {
 func Converge(ctx context.Context, opts Options) (Report, error) {
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
+	}
+	if opts.BackgroundQoS {
+		if restore, err := xnu.ApplyBackgroundQoS(); err == nil {
+			defer restore()
+		}
 	}
 	ws := strings.TrimSpace(opts.Workspace)
 	if ws == "" {
@@ -193,6 +201,17 @@ func Converge(ctx context.Context, opts Options) (Report, error) {
 				rep.CompressedSnapshots = append(rep.CompressedSnapshots, snap.ID)
 			} else {
 				considerDeadline(dueAt)
+			}
+		}
+	}
+
+	// 5. Two-phase 48h tombstone retention cleanup (dry-run aware).
+	if revStore, err := truth.NewRevisionStore(absWS); err == nil {
+		if tRep, err := revStore.PurgeExpiredTombstones(now, opts.DryRun); err == nil {
+			if opts.DryRun {
+				rep.PurgedTombstones = tRep.Expired
+			} else {
+				rep.PurgedTombstones = tRep.Purged
 			}
 		}
 	}

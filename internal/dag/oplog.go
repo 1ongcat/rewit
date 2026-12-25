@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"rewit/internal/flock"
+	"rewit/internal/xnu"
 )
 
 func (s *FileStore) load() error {
@@ -81,6 +82,10 @@ func (s *FileStore) writeEntry(entry OplogEntry) error {
 		if _, err := f.Write(data); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("dag: append oplog: %w", err)
+		}
+		if err := xnu.BarrierFsync(f); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("dag: barrier fsync oplog: %w", err)
 		}
 		return f.Close()
 	})

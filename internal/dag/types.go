@@ -90,21 +90,25 @@ const (
 
 // StepNode represents a single causal node in the rewit timeline DAG.
 type StepNode struct {
-	ID             string    `json:"id"`
-	Seq            int       `json:"seq,omitempty"`
-	ParentID       string    `json:"parent_id,omitempty"`
-	Branch         string    `json:"branch"`
-	SnapshotID     string    `json:"snapshot_id"`
-	GitRef         string    `json:"git_ref,omitempty"`
-	ConversationID string    `json:"conversation_id,omitempty"`
-	SessionID      string    `json:"session_id,omitempty"`
-	TraceID        string    `json:"trace_id,omitempty"`
-	AgentStepIdx   *int      `json:"agent_step_idx,omitempty"`
-	Note           string    `json:"note,omitempty"`
-	Verified       bool      `json:"verified,omitempty"`
-	VerifiedBy     string    `json:"verified_by,omitempty"`
-	Decision       *Decision `json:"decision,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID              string         `json:"id"`
+	Seq             int            `json:"seq,omitempty"`
+	ParentID        string         `json:"parent_id,omitempty"`
+	Branch          string         `json:"branch"`
+	SnapshotID      string         `json:"snapshot_id"`
+	GitRef          string         `json:"git_ref,omitempty"`
+	ConversationID  string         `json:"conversation_id,omitempty"`
+	SessionID       string         `json:"session_id,omitempty"`
+	TraceID         string         `json:"trace_id,omitempty"`
+	AgentStepIdx    *int           `json:"agent_step_idx,omitempty"`
+	Note            string         `json:"note,omitempty"`
+	Verified        bool           `json:"verified,omitempty"`
+	VerifiedBy      string         `json:"verified_by,omitempty"`
+	Decision        *Decision      `json:"decision,omitempty"`
+	ArtifactState   ArtifactState  `json:"artifact_state,omitempty"`
+	ExecutionState  ExecutionState `json:"execution_state,omitempty"`
+	InputArtifacts  []string       `json:"input_artifacts,omitempty"`
+	OutputArtifacts []string       `json:"output_artifacts,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
 }
 
 // OplogEntry represents one immutable line in .rewit/oplog.jsonl.

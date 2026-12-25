@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"rewit/internal/flock"
+	"rewit/internal/xnu"
 )
 
 const (
@@ -136,7 +137,7 @@ func rewriteOplogAtomic(oplogPath string, lines []string) error {
 		}
 	}
 	if writeErr == nil {
-		writeErr = f.Sync()
+		writeErr = xnu.BarrierFsync(f)
 	}
 	if closeErr := f.Close(); writeErr == nil {
 		writeErr = closeErr
@@ -145,6 +146,8 @@ func rewriteOplogAtomic(oplogPath string, lines []string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("dag: write temp oplog: %w", writeErr)
 	}
+	// Clear UF_APPEND if set on oplogPath before atomic replacement.
+	_ = xnu.ClearFlags(oplogPath, xnu.FlagAppend)
 	if err := os.Rename(tmpPath, oplogPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("dag: replace oplog: %w", err)

@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"rewit/internal/xnu"
 )
 
 const (
@@ -138,19 +140,23 @@ func (s *Store) LoadManifest(id string) (Manifest, error) {
 	}, nil
 }
 
+func writeManifestFile(mp string, m Manifest) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return fmt.Errorf("snapshot: encode manifest %s: %w", mp, err)
+	}
+	if err := xnu.AtomicWriteFile(mp, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("snapshot: write manifest %s: %w", mp, err)
+	}
+	return nil
+}
+
 func (s *Store) writeManifest(id string, m Manifest) error {
 	mp, err := s.manifestPath(id)
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return fmt.Errorf("snapshot: encode manifest %s: %w", id, err)
-	}
-	if err := os.WriteFile(mp, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("snapshot: write manifest %s: %w", id, err)
-	}
-	return nil
+	return writeManifestFile(mp, m)
 }
 
 func (s *Store) createDeltaSnapshot(id string, opts Options) error {
@@ -175,9 +181,13 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 		hasParent = true
 	}
 
-	if err := os.MkdirAll(filepath.Join(dst, deltaFilesSubdir), 0o755); err != nil {
-		return fmt.Errorf("snapshot: create delta dir: %w", err)
+	staging := filepath.Join(s.SnapshotsDir, ".pending-"+id)
+	_ = os.RemoveAll(staging)
+	if err := os.MkdirAll(filepath.Join(staging, deltaFilesSubdir), 0o755); err != nil {
+		return fmt.Errorf("snapshot: create delta staging dir: %w", err)
 	}
+	_ = xnu.SetXattr(staging, "com.rewit.state", []byte("PENDING"))
+	_ = xnu.SetXattr(staging, "com.rewit.artifact.id", []byte(id))
 
 	srcRoot := s.WorkspaceRoot
 	if opts.SourceDir != "" {
@@ -241,7 +251,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 					return nil
 				}
 			}
-			dstFile := filepath.Join(dst, deltaFilesSubdir, relNative)
+			dstFile := filepath.Join(staging, deltaFilesSubdir, relNative)
 			if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
 				return err
 			}
@@ -275,7 +285,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 					manifest.Files[rel] = prev
 					return nil
 				}
-				return cloneIntoDelta(path, dst, relNative, rel, id, size, modNS, mode, sum, &manifest)
+				return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, sum, &manifest)
 			}
 		}
 
@@ -283,10 +293,10 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 		if err != nil {
 			return err
 		}
-		return cloneIntoDelta(path, dst, relNative, rel, id, size, modNS, mode, sum, &manifest)
+		return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, sum, &manifest)
 	})
 	if walkErr != nil {
-		_ = os.RemoveAll(dst)
+		_ = os.RemoveAll(staging)
 		return fmt.Errorf("snapshot: walk workspace: %w", walkErr)
 	}
 
@@ -301,13 +311,21 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	sort.Strings(manifest.Deleted)
 
 	if opts.SkipIfUnchanged && hasParent && len(manifest.Changed) == 0 && len(manifest.Deleted) == 0 {
-		_ = os.RemoveAll(dst)
+		_ = os.RemoveAll(staging)
 		return errUnchanged
 	}
 
-	if err := s.writeManifest(id, manifest); err != nil {
-		_ = os.RemoveAll(dst)
+	if err := writeManifestFile(filepath.Join(staging, manifestFileName), manifest); err != nil {
+		_ = os.RemoveAll(staging)
 		return err
+	}
+	_ = xnu.SetXattr(staging, "com.rewit.state", []byte("LIVE"))
+	if err := xnu.RenameExcl(staging, dst); err != nil {
+		_ = os.RemoveAll(staging)
+		if xnu.IsEEXIST(err) {
+			return fmt.Errorf("snapshot: destination already exists: %s", dst)
+		}
+		return fmt.Errorf("snapshot: publish %s: %w", id, err)
 	}
 	return nil
 }

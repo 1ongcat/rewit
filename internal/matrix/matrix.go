@@ -17,6 +17,7 @@ import (
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
 	"rewit/internal/truth"
+	"rewit/internal/xnu"
 )
 
 // Variant defines one counterfactual command to execute on an isolated branch.
@@ -34,7 +35,9 @@ type VariantResult struct {
 	Step     dag.StepNode      `json:"step"`
 	ToolIO   replay.ToolIO     `json:"tool_io"`
 	ExitCode int               `json:"exit_code"`
+	Reward   float64           `json:"reward"`
 	Duration time.Duration     `json:"duration"`
+	Rusage   *xnu.ProcRusage   `json:"rusage,omitempty"`
 	Output   string            `json:"output"`
 	Diff     diff.TimelineDiff `json:"diff"`
 	Promoted bool              `json:"promoted,omitempty"`
@@ -60,6 +63,7 @@ type Options struct {
 	Ignore      map[string]bool
 	Promote     string // "" | "auto" | <label-or-branch>
 	Cleanup     bool
+	Sandbox     SandboxOptions
 }
 
 // Run executes all variants in parallel on APFS COW forked worktrees.
@@ -175,14 +179,16 @@ func runVariant(ctx context.Context, opts Options, v Variant, branchName, tmpRoo
 	}
 
 	start := time.Now()
-	out, exitCode, execErr := replay.ExecCommand(workDir)(ctx, "shell", v.Command, nil)
+	out, exitCode, ru, execErr := ExecSandboxed(ctx, workDir, v.Command, opts.Sandbox)
 	dur := time.Since(start)
 	res.Output = out
 	res.ExitCode = exitCode
 	res.Duration = dur
+	res.Rusage = ru
 	if execErr != nil && exitCode == 0 {
 		res.ExitCode = 1
 	}
+	res.Reward = ComputeReward(res.ExitCode, res.Error)
 
 	snapInfo, err := opts.SnapStore.Create("", snapshot.Options{
 		Ignore:    opts.Ignore,

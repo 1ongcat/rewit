@@ -1,0 +1,208 @@
+//go:build darwin
+
+package xnu
+
+import (
+	"bytes"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRenameExclAndRenameSwap(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	c := filepath.Join(dir, "c.txt")
+
+	if err := os.WriteFile(a, []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b, []byte("beta"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// RenameExcl must fail with EEXIST if dst exists.
+	if err := RenameExcl(a, b); !IsEEXIST(err) {
+		t.Fatalf("expected EEXIST from RenameExcl, got: %v", err)
+	}
+
+	// RenameExcl succeeds when dst does not exist.
+	if err := RenameExcl(a, c); err != nil {
+		t.Fatalf("RenameExcl to new dst failed: %v", err)
+	}
+
+	// RenameSwap exchanges b and c atomically.
+	if err := RenameSwap(b, c); err != nil {
+		t.Fatalf("RenameSwap failed: %v", err)
+	}
+	gotB, _ := os.ReadFile(b)
+	gotC, _ := os.ReadFile(c)
+	if string(gotB) != "alpha" || string(gotC) != "beta" {
+		t.Fatalf("unexpected swap contents: b=%q c=%q", gotB, gotC)
+	}
+}
+
+func TestFlagsAppendAndImmutable(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "oplog.jsonl")
+	if err := os.WriteFile(f, []byte("line1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// UF_APPEND allows append, blocks truncate/overwrite.
+	if err := AddFlags(f, FlagAppend); err != nil {
+		t.Fatalf("AddFlags(UF_APPEND): %v", err)
+	}
+	defer func() { _ = ClearFlags(f, FlagAppend|FlagImmutable) }()
+
+	if err := os.WriteFile(f, []byte("clobber\n"), 0o644); err == nil {
+		t.Fatalf("expected truncate/overwrite to fail under UF_APPEND")
+	}
+	af, err := os.OpenFile(f, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open O_APPEND failed under UF_APPEND: %v", err)
+	}
+	if _, err := af.WriteString("line2\n"); err != nil {
+		t.Fatalf("append failed under UF_APPEND: %v", err)
+	}
+	if err := BarrierFsync(af); err != nil {
+		t.Fatalf("BarrierFsync failed: %v", err)
+	}
+	_ = af.Close()
+
+	if err := ClearFlags(f, FlagAppend); err != nil {
+		t.Fatalf("ClearFlags(UF_APPEND): %v", err)
+	}
+
+	// UF_IMMUTABLE blocks even append/remove until cleared.
+	if err := AddFlags(f, FlagImmutable); err != nil {
+		t.Fatalf("AddFlags(UF_IMMUTABLE): %v", err)
+	}
+	if err := os.Remove(f); err == nil {
+		t.Fatalf("expected remove to fail under UF_IMMUTABLE")
+	}
+	if err := ClearFlags(f, FlagImmutable); err != nil {
+		t.Fatalf("ClearFlags(UF_IMMUTABLE): %v", err)
+	}
+	if err := os.Remove(f); err != nil {
+		t.Fatalf("expected remove to succeed after clearing UF_IMMUTABLE: %v", err)
+	}
+}
+
+func TestXattrAndFileIdentityBulk(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "artifact.json")
+	if err := os.WriteFile(f, []byte(`{"v":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetXattr(f, "com.rewit.state", []byte("LIVE")); err != nil {
+		t.Fatalf("SetXattr: %v", err)
+	}
+	got, err := GetXattr(f, "com.rewit.state")
+	if err != nil || !bytes.Equal(got, []byte("LIVE")) {
+		t.Fatalf("GetXattr got=%q err=%v", got, err)
+	}
+	names, err := ListXattr(f)
+	if err != nil || len(names) == 0 {
+		t.Fatalf("ListXattr names=%v err=%v", names, err)
+	}
+	if err := RemoveXattr(f, "com.rewit.state"); err != nil {
+		t.Fatalf("RemoveXattr: %v", err)
+	}
+	if _, err := GetXattr(f, "com.rewit.state"); err != ErrXattrNotFound {
+		t.Fatalf("expected ErrXattrNotFound, got %v", err)
+	}
+
+	id1, err := StatIdentity(f)
+	if err != nil {
+		t.Fatalf("StatIdentity: %v", err)
+	}
+	if id1.ObjID == 0 || id1.Size != 7 || id1.IsDir {
+		t.Fatalf("unexpected id1: %+v", id1)
+	}
+
+	// Modify file content; ETag must change.
+	if err := os.WriteFile(f, []byte(`{"v":2,"extra":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id2, err := StatIdentity(f)
+	if err != nil {
+		t.Fatalf("StatIdentity after write: %v", err)
+	}
+	if id1.ETag() == id2.ETag() {
+		t.Fatalf("expected ETag to change after modification: %s", id1.ETag())
+	}
+
+	entries, err := ReadDirIdentities(dir)
+	if err != nil {
+		t.Fatalf("ReadDirIdentities: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "artifact.json" || entries[0].Identity.ObjID != id2.ObjID {
+		t.Fatalf("unexpected bulk entries: %+v", entries)
+	}
+}
+
+func TestProcRusageQoSClockAndPeerPID(t *testing.T) {
+	ru, err := GetProcRusage(os.Getpid())
+	if err != nil {
+		t.Fatalf("GetProcRusage: %v", err)
+	}
+	if ru.PhysFootprint == 0 {
+		t.Fatalf("expected non-zero PhysFootprint, got %+v", ru)
+	}
+
+	restore, err := ApplyBackgroundQoS()
+	if err != nil {
+		t.Fatalf("ApplyBackgroundQoS: %v", err)
+	}
+	restore()
+
+	u1, err := MonotonicUptime()
+	if err != nil || u1 <= 0 {
+		t.Fatalf("MonotonicUptime: %v %v", u1, err)
+	}
+	u2, err := MonotonicUptime()
+	if err != nil || u2 < u1 {
+		t.Fatalf("MonotonicUptime non-monotonic: u1=%v u2=%v err=%v", u1, u2, err)
+	}
+
+	// Verify LOCAL_PEERPID on an AF_UNIX socket (short path for Darwin 104-byte sun_path limit).
+	sockPath := filepath.Join(os.TempDir(), "rewit-xnu-peer.sock")
+	_ = os.Remove(sockPath)
+	t.Cleanup(func() { _ = os.Remove(sockPath) })
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	done := make(chan int, 1)
+	go func() {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			done <- -1
+			return
+		}
+		defer conn.Close()
+		pid, err := PeerPID(conn)
+		if err != nil {
+			done <- -2
+			return
+		}
+		done <- pid
+	}()
+
+	client, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer client.Close()
+
+	gotPID := <-done
+	if gotPID != os.Getpid() {
+		t.Fatalf("PeerPID mismatch: got=%d want=%d", gotPID, os.Getpid())
+	}
+}

@@ -76,10 +76,11 @@ func ParseKinds(raw string) ([]Kind, error) {
 // Options configures a hybrid fuzzy-semantic search query.
 type Options struct {
 	Query        string
-	Kinds        []Kind // empty means all kinds
-	Branch       string // optional branch filter
-	IncludeStale bool   // if false (default), stale/superseded claims & lessons are excluded
-	Limit        int    // maximum hits to return (<= 0 defaults to 10)
+	Kinds        []Kind        // empty means all kinds
+	Branch       string        // optional branch filter
+	FilterGroups []FilterGroup // optional DNF (OR of ANDs) structured metadata filter
+	IncludeStale bool          // if false (default), stale/superseded claims & lessons are excluded
+	Limit        int           // maximum hits to return (<= 0 defaults to 10)
 	MinScore     float64
 }
 
@@ -168,6 +169,23 @@ func Search(dagStore *dag.FileStore, truthStore *truth.FileStore, opts Options) 
 	docs, filteredStale, err := collectDocuments(dagStore, truthStore, kindAllow, opts.Branch, opts.IncludeStale)
 	if err != nil {
 		return Result{}, err
+	}
+	if len(opts.FilterGroups) > 0 {
+		filtered := make([]document, 0, len(docs))
+		for _, d := range docs {
+			attrs := map[string]string{
+				"kind":   string(d.hit.Kind),
+				"id":     d.hit.ID,
+				"branch": d.hit.Branch,
+				"status": d.hit.Status,
+				"tags":   strings.Join(d.hit.Tags, ","),
+				"title":  d.hit.Title,
+			}
+			if MatchesDNF(attrs, opts.FilterGroups) {
+				filtered = append(filtered, d)
+			}
+		}
+		docs = filtered
 	}
 
 	res := Result{

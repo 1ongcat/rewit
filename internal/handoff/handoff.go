@@ -56,6 +56,7 @@ type Pack struct {
 	FailedTools  []replay.ToolIO      `json:"failed_tools,omitempty"`
 	ActiveClaims []truth.Claim        `json:"active_claims,omitempty"`
 	Decisions    []dag.DecisionRecord `json:"decisions,omitempty"`
+	Actions      *EventActions        `json:"actions,omitempty"`
 	GeneratedAt  time.Time            `json:"generated_at"`
 }
 
