@@ -12,14 +12,16 @@ import (
 	"golang.org/x/sys/unix"
 
 	"rewit/internal/snapshot"
+	"rewit/internal/xnu"
 )
 
-// WatchOptions configures the Edge-triggered (kqueue) + Level-triggered +
-// Precise Deadline reconciliation loop.
+// WatchOptions configures the Edge-triggered (kqueue / FSEvents / aapl_gate) +
+// Level-triggered + Precise Deadline reconciliation loop.
 type WatchOptions struct {
 	Converge     Options
 	Debounce     time.Duration // defaults to DefaultDebounce (500ms)
-	GateSocket   string        // optional aapl_gate.sock path; when set, replaces local kqueue
+	GateSocket   string        // optional aapl_gate.sock path; when set, replaces local watcher
+	UseFSEvents  bool          // when true (and GateSocket is empty), uses Apple FSEvents for recursive watching
 	HookSocket   string        // optional AF_UNIX socket for LOCAL_PEERPID-verified IngestEvents
 	IngestConfig IngestConfig  // batching/overlap config when HookSocket is set
 	OnConverge   func(rep Report, err error)
@@ -55,21 +57,47 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 		}()
 		defer runWG.Wait()
 	} else {
-		var err error
-		kw, err = newKqueueWatcher(watchTargets(absWS))
-		if err != nil {
-			return err
+		var fsw *xnu.FSEventsWatcher
+		if opts.UseFSEvents {
+			fsw, _ = xnu.NewFSEventsWatcher([]string{absWS}, 50*time.Millisecond)
 		}
-		runWG.Add(1)
-		go func() {
-			defer runWG.Done()
-			kw.Run(ctx, edgeCh)
-		}()
-		defer func() {
-			kw.Wake()
-			runWG.Wait()
-			kw.Close()
-		}()
+		if fsw != nil {
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-fsw.Events():
+						select {
+						case edgeCh <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}()
+			defer func() {
+				fsw.Close()
+				runWG.Wait()
+			}()
+		} else {
+			var err error
+			kw, err = newKqueueWatcher(watchTargets(absWS))
+			if err != nil {
+				return err
+			}
+			runWG.Add(1)
+			go func() {
+				defer runWG.Done()
+				kw.Run(ctx, edgeCh)
+			}()
+			defer func() {
+				kw.Wake()
+				runWG.Wait()
+				kw.Close()
+			}()
+		}
 	}
 
 	if hookSock := strings.TrimSpace(opts.HookSocket); hookSock != "" {

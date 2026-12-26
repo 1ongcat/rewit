@@ -2,9 +2,11 @@ package dag
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,16 +36,33 @@ func (s *FileStore) load() error {
 }
 
 func (s *FileStore) loadFile(path string) error {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	var reader io.Reader
+	if strings.HasSuffix(path, archiveLZFSEExt) {
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("dag: read compressed oplog %s: %w", path, err)
+		}
+		plain, err := xnu.DecompressLZFSEFramed(raw)
+		if err != nil {
+			return fmt.Errorf("dag: decompress oplog %s: %w", path, err)
+		}
+		reader = bytes.NewReader(plain)
+	} else {
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("dag: open oplog %s: %w", path, err)
+		}
+		defer f.Close()
+		reader = f
 	}
-	if err != nil {
-		return fmt.Errorf("dag: open oplog %s: %w", path, err)
-	}
-	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lineNum := 0
 	for scanner.Scan() {

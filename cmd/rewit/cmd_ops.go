@@ -247,6 +247,7 @@ func runWatch(args []string, stdout, stderr io.Writer) error {
 	coldAfter := fs.Duration("cold-after", reconcile.DefaultColdAfter, "APFS-compress non-HEAD snapshots older than this duration (0 disables)")
 	orphanTTL := fs.Duration("orphan-ttl", reconcile.DefaultOrphanTTL, "clean leftover .rewit/tmp worktrees older than this duration (0 disables)")
 	gateSocket := fs.String("gate-socket", "", "optional aapl_gate.sock path (or \"auto\" to use AAPL_GATE_SOCKET / default temp path)")
+	useFSEvents := fs.Bool("fsevents", true, "use native macOS CoreServices FSEvents for recursive whole-tree watching when gate-socket is unset")
 	hookSocket := fs.String("hook-socket", "", "optional AF_UNIX socket path for LOCAL_PEERPID-verified hook event ingestion")
 	ingestCount := fs.Int("ingest-count", 16, "flush ingest buffer after N events")
 	ingestIdle := fs.Duration("ingest-idle", 30*time.Second, "flush ingest buffer after idle duration")
@@ -279,9 +280,10 @@ func runWatch(args []string, stdout, stderr io.Writer) error {
 			ColdAfter:     *coldAfter,
 			OrphanTTL:     *orphanTTL,
 		},
-		Debounce:   *debounce,
-		GateSocket: resolvedGate,
-		HookSocket: strings.TrimSpace(*hookSocket),
+		Debounce:    *debounce,
+		GateSocket:  resolvedGate,
+		UseFSEvents: *useFSEvents,
+		HookSocket:  strings.TrimSpace(*hookSocket),
 		IngestConfig: reconcile.IngestConfig{
 			EventCountThreshold: *ingestCount,
 			IdleDuration:        *ingestIdle,

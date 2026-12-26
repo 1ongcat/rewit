@@ -212,3 +212,67 @@ func TestListArchiveFiles_NumericChunkSort(t *testing.T) {
 		}
 	}
 }
+
+func TestFileStore_CompressColdArchivesAndTransparentReload(t *testing.T) {
+	ws := t.TempDir()
+	store, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "step_1", SnapshotID: "snap_1", Note: "initial work"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "step_2", SnapshotID: "snap_2", Note: "checkpoint: v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendNode(StepNode{ID: "step_3", SnapshotID: "snap_3", Note: "post checkpoint"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := store.ArchiveBeforeLatestCheckpoint()
+	if err != nil {
+		t.Fatalf("ArchiveBeforeLatestCheckpoint: %v", err)
+	}
+	if rep.ArchivedEntries != 1 || len(rep.ArchiveFiles) != 1 {
+		t.Fatalf("unexpected archive report: %+v", rep)
+	}
+
+	now := time.Now().UTC()
+	// Too fresh -> should not compress yet, and should report a future deadline.
+	comp1, nextDue, err := store.CompressColdArchives(30*time.Minute, now, false)
+	if err != nil {
+		t.Fatalf("CompressColdArchives(fresh): %v", err)
+	}
+	if len(comp1) != 0 || nextDue == nil {
+		t.Fatalf("expected 0 compressed and non-nil nextDue, got comp=%v nextDue=%v", comp1, nextDue)
+	}
+
+	// Past threshold -> compresses to .jsonl.lzfse and removes plain .jsonl.
+	comp2, nextDue2, err := store.CompressColdArchives(30*time.Minute, now.Add(1*time.Hour), false)
+	if err != nil {
+		t.Fatalf("CompressColdArchives(cold): %v", err)
+	}
+	if len(comp2) != 1 || nextDue2 != nil {
+		t.Fatalf("expected 1 compressed and nil nextDue, got comp=%v nextDue=%v", comp2, nextDue2)
+	}
+	lzfsePath := filepath.Join(store.ArchiveDir(), comp2[0]+".lzfse")
+	if _, err := os.Stat(lzfsePath); err != nil {
+		t.Fatalf("expected compressed archive %s to exist: %v", lzfsePath, err)
+	}
+	if _, err := os.Stat(filepath.Join(store.ArchiveDir(), comp2[0])); !os.IsNotExist(err) {
+		t.Fatalf("expected plain archive to be removed, got err=%v", err)
+	}
+
+	// Reload from scratch and verify all 3 steps (including step_1 from .jsonl.lzfse) are intact.
+	reloaded, err := NewFileStore(ws)
+	if err != nil {
+		t.Fatalf("reload FileStore with .lzfse archive: %v", err)
+	}
+	nodes, err := reloaded.Log("")
+	if err != nil {
+		t.Fatalf("reloaded.Log: %v", err)
+	}
+	if len(nodes) != 3 || nodes[0].ID != "step_1" || nodes[2].ID != "step_3" {
+		t.Fatalf("unexpected reloaded nodes: %+v", nodes)
+	}
+}

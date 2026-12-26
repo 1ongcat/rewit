@@ -18,6 +18,7 @@ import (
 
 const (
 	archiveDirName     = "archive"
+	archiveLZFSEExt    = ".lzfse"
 	maxArchiveFileSize = 64 * 1024 // 64 KiB per archive chunk
 )
 
@@ -217,8 +218,82 @@ func appendArchiveLines(archiveDir string, lines []string, entries []OplogEntry,
 	return touched, nil
 }
 
+// CompressColdArchives compresses rotated .jsonl oplog archive chunks older than
+// olderThan into self-describing Apple LZFSE (.jsonl.lzfse) files via
+// libcompression.dylib, returning the compressed filenames and the earliest
+// future due time for remaining hot chunks.
+func (s *FileStore) CompressColdArchives(olderThan time.Duration, now time.Time, dryRun bool) ([]string, *time.Time, error) {
+	if olderThan <= 0 {
+		return nil, nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var compressed []string
+	var nextDue time.Time
+	err := flock.WithLock(s.OplogPath+".lock", func() error {
+		archiveDir := s.ArchiveDir()
+		entries, err := xnu.ReadDirIdentities(archiveDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("dag: scan archive dir: %w", err)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+
+		for _, e := range entries {
+			if e.Identity.IsDir || strings.HasSuffix(e.Name, archiveLZFSEExt) {
+				continue
+			}
+			if _, _, ok := parseArchiveFilename(e.Name); !ok {
+				continue
+			}
+			dueAt := e.Identity.ModTime.UTC().Add(olderThan)
+			if now.Before(dueAt) {
+				if nextDue.IsZero() || dueAt.Before(nextDue) {
+					nextDue = dueAt
+				}
+				continue
+			}
+			if !dryRun {
+				srcPath := filepath.Join(archiveDir, e.Name)
+				raw, err := os.ReadFile(srcPath)
+				if err != nil {
+					return fmt.Errorf("dag: read cold archive %s: %w", e.Name, err)
+				}
+				framed, err := xnu.CompressLZFSEFramed(raw)
+				if err != nil {
+					return fmt.Errorf("dag: lzfse compress %s: %w", e.Name, err)
+				}
+				dstPath := srcPath + archiveLZFSEExt
+				if err := xnu.AtomicWriteFile(dstPath, framed, 0o644); err != nil {
+					return fmt.Errorf("dag: write compressed archive %s: %w", dstPath, err)
+				}
+				if err := os.Remove(srcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("dag: remove uncompressed archive %s: %w", srcPath, err)
+				}
+			}
+			compressed = append(compressed, e.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if !nextDue.IsZero() {
+		t := nextDue.UTC()
+		return compressed, &t, nil
+	}
+	return compressed, nil, nil
+}
+
 func latestChunkForDate(archiveDir, date string) (int, int64, error) {
-	dirEntries, err := os.ReadDir(archiveDir)
+	entries, err := xnu.ReadDirIdentities(archiveDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, 0, nil
@@ -227,27 +302,31 @@ func latestChunkForDate(archiveDir, date string) (int, int64, error) {
 	}
 
 	maxChunk := -1
-	for _, de := range dirEntries {
-		if de.IsDir() {
+	var maxSize int64
+	maxCompressed := false
+	for _, e := range entries {
+		if e.Identity.IsDir {
 			continue
 		}
-		d, chunk, ok := parseArchiveFilename(de.Name())
+		d, chunk, ok := parseArchiveFilename(e.Name)
 		if !ok || d != date {
 			continue
 		}
-		if chunk > maxChunk {
+		isComp := strings.HasSuffix(e.Name, archiveLZFSEExt)
+		if chunk > maxChunk || (chunk == maxChunk && isComp) {
 			maxChunk = chunk
+			maxSize = e.Identity.Size
+			maxCompressed = isComp
 		}
 	}
 	if maxChunk < 0 {
 		return 0, 0, nil
 	}
-
-	info, err := os.Stat(filepath.Join(archiveDir, archiveFileName(date, maxChunk)))
-	if err != nil {
-		return 0, 0, fmt.Errorf("dag: stat archive chunk: %w", err)
+	// Never append plain JSONL onto an already LZFSE-compressed chunk; roll to next chunk.
+	if maxCompressed {
+		return maxChunk + 1, 0, nil
 	}
-	return maxChunk, info.Size(), nil
+	return maxChunk, maxSize, nil
 }
 
 type archiveFileMeta struct {
@@ -257,7 +336,7 @@ type archiveFileMeta struct {
 }
 
 func listArchiveFiles(archiveDir string) ([]string, error) {
-	dirEntries, err := os.ReadDir(archiveDir)
+	entries, err := xnu.ReadDirIdentities(archiveDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -266,16 +345,16 @@ func listArchiveFiles(archiveDir string) ([]string, error) {
 	}
 
 	var files []archiveFileMeta
-	for _, de := range dirEntries {
-		if de.IsDir() {
+	for _, e := range entries {
+		if e.Identity.IsDir {
 			continue
 		}
-		date, chunk, ok := parseArchiveFilename(de.Name())
+		date, chunk, ok := parseArchiveFilename(e.Name)
 		if !ok {
 			continue
 		}
 		files = append(files, archiveFileMeta{
-			path:  filepath.Join(archiveDir, de.Name()),
+			path:  filepath.Join(archiveDir, e.Name),
 			date:  date,
 			chunk: chunk,
 		})
@@ -285,7 +364,10 @@ func listArchiveFiles(archiveDir string) ([]string, error) {
 		if files[i].date != files[j].date {
 			return files[i].date < files[j].date
 		}
-		return files[i].chunk < files[j].chunk
+		if files[i].chunk != files[j].chunk {
+			return files[i].chunk < files[j].chunk
+		}
+		return files[i].path < files[j].path
 	})
 
 	out := make([]string, len(files))
@@ -296,10 +378,11 @@ func listArchiveFiles(archiveDir string) ([]string, error) {
 }
 
 func parseArchiveFilename(name string) (date string, chunk int, ok bool) {
-	if !strings.HasPrefix(name, "oplog-") || !strings.HasSuffix(name, ".jsonl") {
+	trimmed := strings.TrimSuffix(name, archiveLZFSEExt)
+	if !strings.HasPrefix(trimmed, "oplog-") || !strings.HasSuffix(trimmed, ".jsonl") {
 		return "", 0, false
 	}
-	stem := strings.TrimSuffix(strings.TrimPrefix(name, "oplog-"), ".jsonl")
+	stem := strings.TrimSuffix(strings.TrimPrefix(trimmed, "oplog-"), ".jsonl")
 	if len(stem) == 10 {
 		if _, err := time.Parse("2006-01-02", stem); err != nil {
 			return "", 0, false

@@ -267,6 +267,71 @@ func TestWatch_EdgeWakeupAndPreciseDeadline(t *testing.T) {
 	}
 }
 
+func TestWatch_FSEventsRecursiveSubdirWakeup(t *testing.T) {
+	ws := t.TempDir()
+	nestedDir := filepath.Join(ws, "pkg", "deep", "sub")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(ws, snapshot.DefaultStoreDir)
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var passCount int
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- Watch(ctx, WatchOptions{
+			Converge:    Options{Workspace: ws},
+			Debounce:    40 * time.Millisecond,
+			UseFSEvents: true,
+			OnConverge: func(_ Report, err error) {
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				passCount++
+				mu.Unlock()
+			},
+		})
+	}()
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return passCount >= 1
+	})
+
+	mu.Lock()
+	before := passCount
+	mu.Unlock()
+
+	// Write inside a deep nested directory that kqueue's fixed watchTargets does not monitor.
+	if err := os.WriteFile(filepath.Join(nestedDir, "change.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return passCount > before
+	})
+
+	cancel()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("Watch(FSEvents) exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watch(FSEvents) did not shut down promptly")
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestRenameExclAndRenameSwap(t *testing.T) {
@@ -254,5 +256,64 @@ func TestProcRusageQoSClockAndPeerPID(t *testing.T) {
 	gotPID := <-done
 	if gotPID != os.Getpid() {
 		t.Fatalf("PeerPID mismatch: got=%d want=%d", gotPID, os.Getpid())
+	}
+}
+
+func TestLZFSECompressionRoundTrip(t *testing.T) {
+	src := []byte(strings.Repeat(`{"op":"step","id":"step_001","note":"hello apple lzfse"}`+"\n", 200))
+	framed, err := CompressLZFSEFramed(src)
+	if err != nil {
+		t.Fatalf("CompressLZFSEFramed: %v", err)
+	}
+	if len(framed) >= len(src) {
+		t.Fatalf("expected LZFSE compression ratio < 1.0: src=%d framed=%d", len(src), len(framed))
+	}
+	decoded, err := DecompressLZFSEFramed(framed)
+	if err != nil {
+		t.Fatalf("DecompressLZFSEFramed: %v", err)
+	}
+	if !bytes.Equal(decoded, src) {
+		t.Fatalf("LZFSE round-trip mismatch: got %d bytes want %d", len(decoded), len(src))
+	}
+
+	// Empty payload round-trip.
+	emptyFramed, err := CompressLZFSEFramed(nil)
+	if err != nil {
+		t.Fatalf("CompressLZFSEFramed(nil): %v", err)
+	}
+	emptyDecoded, err := DecompressLZFSEFramed(emptyFramed)
+	if err != nil || len(emptyDecoded) != 0 {
+		t.Fatalf("DecompressLZFSEFramed(empty): len=%d err=%v", len(emptyDecoded), err)
+	}
+}
+
+func TestFSEventsWatcher_RecursiveSubdir(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "a", "b", "c")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := NewFSEventsWatcher([]string{root}, 20*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewFSEventsWatcher: %v", err)
+	}
+	defer w.Close()
+
+	// Drain any initial root creation event if delivered, then write a deep file.
+	select {
+	case <-w.Events():
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	if err := os.WriteFile(filepath.Join(nested, "trigger.txt"), []byte("ping"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-w.Events():
+		// Received FSEvents notification for deep subdirectory write.
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for FSEvents notification on deep subdirectory write")
 	}
 }

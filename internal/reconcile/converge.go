@@ -54,6 +54,7 @@ type Report struct {
 	CleanedOrphans      []string               `json:"cleaned_orphans,omitempty"`
 	PrunedSnapshots     []string               `json:"pruned_snapshots,omitempty"`
 	CompressedSnapshots []string               `json:"compressed_snapshots,omitempty"`
+	CompressedArchives  []string               `json:"compressed_archives,omitempty"`
 	PurgedTombstones    []string               `json:"purged_tombstones,omitempty"`
 	Compaction          *CompactionPlan        `json:"compaction,omitempty"`
 	NextDeadline        *time.Time             `json:"next_deadline,omitempty"`
@@ -64,7 +65,7 @@ func (r Report) Changed() bool {
 	if r.Reconciled != nil && len(r.Reconciled.UpdatedIDs) > 0 {
 		return true
 	}
-	return len(r.CleanedOrphans) > 0 || len(r.PrunedSnapshots) > 0 || len(r.CompressedSnapshots) > 0 || len(r.PurgedTombstones) > 0
+	return len(r.CleanedOrphans) > 0 || len(r.PrunedSnapshots) > 0 || len(r.CompressedSnapshots) > 0 || len(r.CompressedArchives) > 0 || len(r.PurgedTombstones) > 0
 }
 
 // Converge performs a full, idempotent Level-triggered state reconciliation on
@@ -206,6 +207,16 @@ func Converge(ctx context.Context, opts Options) (Report, error) {
 				considerDeadline(dueAt)
 			}
 		}
+
+		// Compress cold rotated oplog archives with native Apple LZFSE (libcompression.dylib).
+		compArchives, nextArchiveDue, err := dagStore.CompressColdArchives(opts.ColdAfter, now, opts.DryRun)
+		if err != nil {
+			return rep, fmt.Errorf("reconcile: compress cold archives: %w", err)
+		}
+		rep.CompressedArchives = compArchives
+		if nextArchiveDue != nil {
+			considerDeadline(*nextArchiveDue)
+		}
 	}
 
 	// 5. Two-phase 48h tombstone retention cleanup (dry-run aware).
@@ -298,6 +309,9 @@ func FormatReport(rep Report) string {
 	}
 	if len(rep.CompressedSnapshots) > 0 {
 		parts = append(parts, fmt.Sprintf("compressed=%d", len(rep.CompressedSnapshots)))
+	}
+	if len(rep.CompressedArchives) > 0 {
+		parts = append(parts, fmt.Sprintf("compressed_archives=%d", len(rep.CompressedArchives)))
 	}
 	if rep.NextDeadline != nil {
 		parts = append(parts, fmt.Sprintf("next_deadline=%s", rep.NextDeadline.Format(time.RFC3339)))
