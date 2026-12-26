@@ -104,7 +104,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  init        initialize .rewit store, git hooks, and .agents/hooks.json")
 	fmt.Fprintln(w, "  doctor      check APFS clonefile, hooks, companion tools, and telemetry")
 	fmt.Fprintln(w, "  converge    run one-shot Level-triggered state convergence and cold tiering")
-	fmt.Fprintln(w, "  watch       run Edge (kqueue) + Level + Precise Deadline reconciler loop")
+	fmt.Fprintln(w, "  watch       run Edge (FSEvents/kqueue/aapl_gate) + Level + Precise Deadline reconciler loop")
 	fmt.Fprintln(w, "  snapshot    manage raw APFS workspace snapshots")
 	fmt.Fprintln(w, "  hook        ingest agent lifecycle hook JSON (snapshot + step + tool_io)")
 	fmt.Fprintln(w, "  mcp         run pure-Go stdio MCP JSON-RPC 2.0 server")

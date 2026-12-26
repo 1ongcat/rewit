@@ -195,5 +195,5 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 }
 
 func printSnapshotUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|prune|compress|archive> [flags] [args]")
+	fmt.Fprintln(w, "usage: rewit snapshot <init|create|list|restore|fork|delete|prune|compress|archive|space> [flags] [args]")
 }

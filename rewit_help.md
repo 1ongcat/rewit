@@ -169,6 +169,7 @@ rewit truth gc -C /path/to/ws -active-only -archive-dir /path/to/archives
 
 ```sh
 rewit snapshot list -C /path/to/ws
+rewit snapshot space -C /path/to/ws [-json]                    # 透過 F_LOG2PHYS_EXT / ATTR_FILE_ALLOCSIZE 統計邏輯、實體與 APFS COW 共享空間
 rewit snapshot compress -C /path/to/ws <snapshot_id>          # 轉為 APFS 透明壓縮 (UF_COMPRESSED)
 rewit snapshot archive -C /path/to/ws <snapshot_id> out.aar   # 封存為 Apple Archive (LZFSE)
 ```
@@ -187,12 +188,12 @@ rewit trace -C /path/to/ws -log ~/.local/state/agy-pcp/telemetry/telemetry.jsonl
 ### 背景狀態收斂（Edge 喚醒 ＋ Level 收斂 ＋ Precise Deadline）
 
 ```sh
-# 單次冪等收斂（truth/evidence 校對、lessons.md 同步、孤兒 tmp 清理、冷快照壓縮、48h tombstone GC、非破壞壓縮規劃、E-core QoS）
+# 單次冪等收斂（truth/evidence 校對、lessons.md 同步、孤兒 tmp 清理、冷快照壓縮、冷 oplog LZFSE 封存、48h tombstone GC、非破壞壓縮規劃、E-core QoS）
 rewit converge -C /path/to/ws
 rewit converge -C /path/to/ws -cold-after 30m -orphan-ttl 10m -bg-qos -compact-tokens 4000 -compact-retain 8 -dry-run
 
-# 啟動零輪詢背景收斂器（kqueue VNODE/USER Edge 喚醒 + debounce + 單一精準 deadline + AF_UNIX LOCAL_PEERPID hook 攝取）
-rewit watch -C /path/to/ws -debounce 500ms -cold-after 30m -keep 32 -hook-socket /tmp/rewit-hook.sock
+# 啟動零輪詢背景收斂器（預設 Apple CoreServices FSEvents 全樹遞迴監控，自動退回 kqueue 或改接 -gate-socket aapl_gate.sock + AF_UNIX LOCAL_PEERPID hook 攝取）
+rewit watch -C /path/to/ws -debounce 500ms -cold-after 30m -keep 32 -fsevents=true -hook-socket /tmp/rewit-hook.sock
 ```
 
 ### MCP Server（Agent 直接整合）
@@ -208,4 +209,4 @@ rewit mcp -C /path/to/ws
 
 - **同 APFS Volume 限制**：`clonefile(2)` 要求工作區、`.rewit/snapshots` 與 `fork -dir` 目標位於同一顆 APFS volume（跨 volume 會回傳 `ErrCrossVolume` / `EXDEV`）。
 - **隔離範圍**：快照與還原操作會自動略過頂層 `.git` 與 `.rewit`，不會污染版本控制歷史。
-- **冷熱分層**：日常 `step` / `fork` 維持零拷貝 COW（不額外壓縮）；僅針對歷史冷快照使用 `snapshot compress`（`ditto --hfsCompression`）或 `truth gc -archive-dir`（`aa -a lzfse`）。
+- **冷熱分層**：日常 `step` / `fork` 維持零拷貝 COW（不額外壓縮）；歷史冷快照透過 `snapshot compress`（`ditto --hfsCompression`）或 `truth gc -archive-dir`（`aa -a lzfse`）處理，旋轉後的冷 `oplog` 封存由 `converge` / `watch` 透過 Apple 原生 `libcompression.dylib` 透明壓縮為 `.jsonl.lzfse`。
