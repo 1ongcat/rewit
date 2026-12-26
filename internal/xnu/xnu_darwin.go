@@ -43,7 +43,9 @@ const (
 	rusageFlavorV4     = 4
 
 	// getattrlist object types (vtype in <sys/vnode.h>) and options (<sys/attr.h>).
+	vreg                 = 1
 	vdir                 = 2
+	vlnk                 = 5
 	fsoptAttrCmnExtended = 0x00000020
 )
 
@@ -80,6 +82,23 @@ func BarrierFsync(f *os.File) error {
 			return f.Sync()
 		}
 		return fmt.Errorf("xnu: fcntl(F_BARRIERFSYNC): %w", err)
+	}
+	return nil
+}
+
+// SetNoCache toggles Darwin F_NOCACHE on f so sequential scans (such as SHA-256
+// hashing large files during snapshot indexing) do not evict hot pages from the
+// macOS Unified Buffer Cache.
+func SetNoCache(f *os.File, enable bool) error {
+	if f == nil {
+		return errors.New("xnu: nil file for SetNoCache")
+	}
+	val := 0
+	if enable {
+		val = 1
+	}
+	if _, err := unix.FcntlInt(f.Fd(), unix.F_NOCACHE, val); err != nil {
+		return fmt.Errorf("xnu: fcntl(F_NOCACHE=%d): %w", val, err)
 	}
 	return nil
 }
@@ -190,11 +209,34 @@ func RemoveXattr(path, name string) error {
 
 // FileIdentity captures O(1) APFS file metadata suitable for ETag and change detection.
 type FileIdentity struct {
-	ObjID    uint64    `json:"obj_id"`
-	GenCount uint32    `json:"gen_count"`
-	Size     int64     `json:"size"`
-	ModTime  time.Time `json:"mod_time"`
-	IsDir    bool      `json:"is_dir"`
+	ObjID     uint64      `json:"obj_id"`
+	GenCount  uint32      `json:"gen_count"`
+	Size      int64       `json:"size"`
+	ModTime   time.Time   `json:"mod_time"`
+	Mode      os.FileMode `json:"mode,omitempty"`
+	IsDir     bool        `json:"is_dir"`
+	IsSymlink bool        `json:"is_symlink,omitempty"`
+	IsRegular bool        `json:"is_regular,omitempty"`
+}
+
+func fileModeFromAttr(objType, accessMask uint32) os.FileMode {
+	m := os.FileMode(accessMask & 0o777)
+	if accessMask&unix.S_ISUID != 0 {
+		m |= os.ModeSetuid
+	}
+	if accessMask&unix.S_ISGID != 0 {
+		m |= os.ModeSetgid
+	}
+	if accessMask&unix.S_ISVTX != 0 {
+		m |= os.ModeSticky
+	}
+	switch objType {
+	case vdir:
+		m |= os.ModeDir
+	case vlnk:
+		m |= os.ModeSymlink
+	}
+	return m
 }
 
 // ETag returns a deterministic O(1) APFS entity tag derived from ObjID, GenCount, Size, and ModTime.
@@ -227,16 +269,21 @@ func StatIdentity(path string) (FileIdentity, error) {
 	}
 	// Request attributes in canonical getattrlist bit order:
 	// CommonAttr:
-	//   ATTR_CMN_OBJTYPE   (0x00000008) -> uint32 (4)
-	//   ATTR_CMN_OBJID     (0x00000020) -> fsobj_id_t { uint32, uint32 } (8)
-	//   ATTR_CMN_MODTIME   (0x00000400) -> timespec { int64, int64 } (16)
-	//   ATTR_CMN_GEN_COUNT (0x00080000) -> uint32 (4)
+	//   ATTR_CMN_OBJTYPE    (0x00000008) -> uint32 (4)
+	//   ATTR_CMN_OBJID      (0x00000020) -> fsobj_id_t { uint32, uint32 } (8)
+	//   ATTR_CMN_MODTIME    (0x00000400) -> timespec { int64, int64 } (16)
+	//   ATTR_CMN_ACCESSMASK (0x00020000) -> uint32 (4)
+	//   ATTR_CMN_GEN_COUNT  (0x00080000) -> uint32 (4)
 	// FileAttr:
 	//   ATTR_FILE_DATALENGTH (0x00000200) -> int64 (8) [only present for regular files]
 	al := attrlist{
 		BitmapCount: unix.ATTR_BIT_MAP_COUNT,
-		CommonAttr:  unix.ATTR_CMN_OBJTYPE | unix.ATTR_CMN_OBJID | unix.ATTR_CMN_MODTIME | unix.ATTR_CMN_GEN_COUNT,
-		FileAttr:    unix.ATTR_FILE_DATALENGTH,
+		CommonAttr: unix.ATTR_CMN_OBJTYPE |
+			unix.ATTR_CMN_OBJID |
+			unix.ATTR_CMN_MODTIME |
+			unix.ATTR_CMN_ACCESSMASK |
+			unix.ATTR_CMN_GEN_COUNT,
+		FileAttr: unix.ATTR_FILE_DATALENGTH,
 	}
 	var buf [128]byte
 	_, _, errno := unix.Syscall6(
@@ -252,25 +299,29 @@ func StatIdentity(path string) (FileIdentity, error) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: %w", path, errno)
 	}
 
-	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + gencount (4) [+ datalength (8)]
+	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + accessmask (4) + gencount (4) [+ datalength (8)]
 	totalLen := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if totalLen < 36 || totalLen > len(buf) {
+	if totalLen < 40 || totalLen > len(buf) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: unexpected length %d", path, totalLen)
 	}
 	objType := binary.LittleEndian.Uint32(buf[4:8])
 	objID := binary.LittleEndian.Uint64(buf[8:16])
 	sec := int64(binary.LittleEndian.Uint64(buf[16:24]))
 	nsec := int64(binary.LittleEndian.Uint64(buf[24:32]))
-	genCount := binary.LittleEndian.Uint32(buf[32:36])
+	accessMask := binary.LittleEndian.Uint32(buf[32:36])
+	genCount := binary.LittleEndian.Uint32(buf[36:40])
 
 	fi := FileIdentity{
-		ObjID:    objID,
-		GenCount: genCount,
-		ModTime:  time.Unix(sec, nsec).UTC(),
-		IsDir:    objType == vdir,
+		ObjID:     objID,
+		GenCount:  genCount,
+		ModTime:   time.Unix(sec, nsec).UTC(),
+		Mode:      fileModeFromAttr(objType, accessMask),
+		IsDir:     objType == vdir,
+		IsSymlink: objType == vlnk,
+		IsRegular: objType == vreg,
 	}
-	if !fi.IsDir && totalLen >= 44 {
-		fi.Size = int64(binary.LittleEndian.Uint64(buf[36:44]))
+	if !fi.IsDir && totalLen >= 48 {
+		fi.Size = int64(binary.LittleEndian.Uint64(buf[40:48]))
 	}
 	return fi, nil
 }
@@ -290,6 +341,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 	//   ATTR_CMN_OBJTYPE        (0x00000008) -> uint32 (4 bytes)
 	//   ATTR_CMN_OBJID          (0x00000020) -> uint64 (8 bytes)
 	//   ATTR_CMN_MODTIME        (0x00000400) -> timespec (16 bytes)
+	//   ATTR_CMN_ACCESSMASK     (0x00020000) -> uint32 (4 bytes)
 	//   ATTR_CMN_GEN_COUNT      (0x00080000) -> uint32 (4 bytes)
 	//   ATTR_FILE_DATALENGTH    (0x00000200) -> int64 (8 bytes, only if returned.FileAttr has it)
 	al := attrlist{
@@ -299,6 +351,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 			unix.ATTR_CMN_OBJTYPE |
 			unix.ATTR_CMN_OBJID |
 			unix.ATTR_CMN_MODTIME |
+			unix.ATTR_CMN_ACCESSMASK |
 			unix.ATTR_CMN_GEN_COUNT,
 		FileAttr: unix.ATTR_FILE_DATALENGTH,
 	}
@@ -385,6 +438,12 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 				pos += 16
 			}
 
+			var accessMask uint32
+			if retCommon&unix.ATTR_CMN_ACCESSMASK != 0 && pos+4 <= len(rec) {
+				accessMask = binary.LittleEndian.Uint32(rec[pos : pos+4])
+				pos += 4
+			}
+
 			var genCount uint32
 			if retCommon&unix.ATTR_CMN_GEN_COUNT != 0 && pos+4 <= len(rec) {
 				genCount = binary.LittleEndian.Uint32(rec[pos : pos+4])
@@ -402,11 +461,14 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 			out = append(out, BulkEntry{
 				Name: name,
 				Identity: FileIdentity{
-					ObjID:    objID,
-					GenCount: genCount,
-					Size:     size,
-					ModTime:  modTime,
-					IsDir:    objType == vdir,
+					ObjID:     objID,
+					GenCount:  genCount,
+					Size:      size,
+					ModTime:   modTime,
+					Mode:      fileModeFromAttr(objType, accessMask),
+					IsDir:     objType == vdir,
+					IsSymlink: objType == vlnk,
+					IsRegular: objType == vreg,
 				},
 			})
 		}

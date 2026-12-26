@@ -589,3 +589,70 @@ func TestStore_SkipIfUnchangedAndPruneKeep(t *testing.T) {
 		t.Fatalf("expected 2 remaining snapshots, got %d", len(remaining))
 	}
 }
+
+func TestStore_DeltaAPFSIdentityAndNoCacheLargeFile(t *testing.T) {
+	ws := t.TempDir()
+	small := filepath.Join(ws, "same_mtime.txt")
+	large := filepath.Join(ws, "large.bin")
+
+	if err := os.WriteFile(small, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create a >64 KiB file to exercise the F_NOCACHE SHA-256 read path.
+	largeBuf := make([]byte, 96*1024)
+	for i := range largeBuf {
+		largeBuf[i] = byte(i % 251)
+	}
+	if err := os.WriteFile(large, largeBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := store.Create("snap_20261226T000001_id1", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := store.LoadManifest(s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := m1.Files["same_mtime.txt"]
+	if e1.ObjID == 0 {
+		t.Fatalf("expected non-zero APFS ObjID in manifest entry, got %+v", e1)
+	}
+
+	// Atomically replace small with different same-length content AND restore exact original mtime.
+	// Size, Mode, and ModTimeNS are identical, so only APFS ObjID change detects it.
+	origInfo, err := os.Stat(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(ws, ".replace-tmp")
+	if err := os.WriteFile(tmp, []byte("bbbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, small); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := store.Create("snap_20261226T000002_id2", Options{ParentID: s1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := store.LoadManifest(s2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m2.Changed) != 1 || m2.Changed[0] != "same_mtime.txt" {
+		t.Fatalf("expected same_mtime.txt detected via APFS ObjID change, got changed=%v", m2.Changed)
+	}
+	if m2.Files["large.bin"].SourceID != s1.ID {
+		t.Fatalf("expected unchanged large.bin to reuse parent source %s, got %s", s1.ID, m2.Files["large.bin"].SourceID)
+	}
+}

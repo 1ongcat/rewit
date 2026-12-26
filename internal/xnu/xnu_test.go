@@ -143,6 +143,56 @@ func TestXattrAndFileIdentityBulk(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name != "artifact.json" || entries[0].Identity.ObjID != id2.ObjID {
 		t.Fatalf("unexpected bulk entries: %+v", entries)
 	}
+	if !entries[0].Identity.IsRegular || entries[0].Identity.IsDir || entries[0].Identity.IsSymlink {
+		t.Fatalf("unexpected entry type flags: %+v", entries[0].Identity)
+	}
+	if entries[0].Identity.Mode.Perm() != 0o644 {
+		t.Fatalf("expected perm 0644, got %o", entries[0].Identity.Mode.Perm())
+	}
+
+	// Verify symlink and executable permissions in ReadDirIdentities + StatIdentity.
+	execFile := filepath.Join(dir, "run.sh")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(dir, "link.json")
+	if err := os.Symlink("artifact.json", linkFile); err != nil {
+		t.Fatal(err)
+	}
+	linkID, err := StatIdentity(linkFile)
+	if err != nil {
+		t.Fatalf("StatIdentity symlink: %v", err)
+	}
+	if !linkID.IsSymlink || linkID.Mode&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink identity, got %+v", linkID)
+	}
+	bulk2, err := ReadDirIdentities(dir)
+	if err != nil {
+		t.Fatalf("ReadDirIdentities(2): %v", err)
+	}
+	byName := make(map[string]FileIdentity, len(bulk2))
+	for _, e := range bulk2 {
+		byName[e.Name] = e.Identity
+	}
+	if byName["run.sh"].Mode.Perm() != 0o755 || !byName["run.sh"].IsRegular {
+		t.Fatalf("unexpected run.sh identity: %+v", byName["run.sh"])
+	}
+	if !byName["link.json"].IsSymlink || byName["link.json"].Mode&os.ModeSymlink == 0 {
+		t.Fatalf("unexpected link.json identity: %+v", byName["link.json"])
+	}
+
+	// Verify SetNoCache toggle on an open file descriptor.
+	rf, err := os.Open(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	if err := SetNoCache(rf, true); err != nil {
+		t.Fatalf("SetNoCache(true): %v", err)
+	}
+	if err := SetNoCache(rf, false); err != nil {
+		t.Fatalf("SetNoCache(false): %v", err)
+	}
 }
 
 func TestProcRusageQoSClockAndPeerPID(t *testing.T) {

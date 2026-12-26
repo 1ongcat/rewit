@@ -29,6 +29,9 @@ func TestExecSandboxed_SeatbeltWriteBoundaryAndRusage(t *testing.T) {
 	if ru == nil {
 		t.Fatalf("expected non-nil ProcRusage telemetry")
 	}
+	if ru.LifetimeMaxPhysFootprint == 0 && ru.PhysFootprint == 0 {
+		t.Fatalf("expected non-zero memory footprint in ProcRusage, got %+v", ru)
+	}
 	if _, err := os.Stat(filepath.Join(workDir, "inside.txt")); err != nil {
 		t.Fatalf("inside.txt not created: %v", err)
 	}

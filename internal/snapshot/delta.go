@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,9 +19,10 @@ import (
 )
 
 const (
-	manifestFileName = "manifest.json"
-	deltaFilesSubdir = "files"
-	manifestVersion  = 1
+	manifestFileName     = "manifest.json"
+	deltaFilesSubdir     = "files"
+	manifestVersion      = 1
+	noCacheHashThreshold = 64 * 1024 // use F_NOCACHE for SHA-256 reads >= 64 KiB
 )
 
 var errUnchanged = errors.New("snapshot: workspace unchanged relative to parent")
@@ -33,6 +33,8 @@ type FileEntry struct {
 	Size      int64       `json:"size"`
 	ModTimeNS int64       `json:"mod_time_ns"`
 	Mode      os.FileMode `json:"mode"`
+	ObjID     uint64      `json:"obj_id,omitempty"`
+	GenCount  uint32      `json:"gen_count,omitempty"`
 	Symlink   string      `json:"symlink,omitempty"`
 	SHA256    string      `json:"sha256,omitempty"`
 }
@@ -208,45 +210,18 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	}
 	seen := make(map[string]bool)
 
-	walkErr := filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		relNative, err := filepath.Rel(srcRoot, path)
-		if err != nil {
-			return err
-		}
-		if relNative == "." {
-			return nil
-		}
-
-		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
-		if matcher.MatchPath(relNative, isDir) {
-			if isDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if isDir {
-			return nil
-		}
-
+	walkErr := walkDirBulk(srcRoot, matcher, func(path, relNative string, entry xnu.BulkEntry) error {
 		rel := filepath.ToSlash(relNative)
 		seen[rel] = true
+		iden := entry.Identity
 
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-
-		if d.Type()&os.ModeSymlink != 0 {
+		if iden.IsSymlink {
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
 			if hasParent {
-				if prev, ok := parentManifest.Files[rel]; ok && prev.Symlink == target && prev.Mode == info.Mode() {
+				if prev, ok := parentManifest.Files[rel]; ok && prev.Symlink == target && prev.Mode == iden.Mode {
 					manifest.Files[rel] = prev
 					return nil
 				}
@@ -260,40 +235,54 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 			}
 			manifest.Files[rel] = FileEntry{
 				SourceID: id,
-				Mode:     info.Mode(),
+				Mode:     iden.Mode,
+				ObjID:    iden.ObjID,
+				GenCount: iden.GenCount,
 				Symlink:  target,
 			}
 			manifest.Changed = append(manifest.Changed, rel)
 			return nil
 		}
 
-		mode := info.Mode().Perm()
-		size := info.Size()
-		modNS := info.ModTime().UnixNano()
+		mode := iden.Mode.Perm()
+		size := iden.Size
+		modNS := iden.ModTime.UnixNano()
 
 		if hasParent {
 			if prev, ok := parentManifest.Files[rel]; ok && prev.Symlink == "" && prev.Size == size && prev.Mode == mode {
-				if prev.ModTimeNS == modNS {
+				// O(1) APFS identity fast-path: matching ObjID + GenCount + ModTimeNS
+				// guarantees the file was neither modified in-place nor atomically replaced.
+				if prev.ObjID != 0 && prev.ObjID == iden.ObjID && prev.GenCount == iden.GenCount && prev.ModTimeNS == modNS {
 					manifest.Files[rel] = prev
 					return nil
 				}
-				sum, err := hashFileSHA256(path)
+				// Legacy manifest fallback (prev.ObjID == 0) when ModTimeNS matches.
+				if prev.ObjID == 0 && prev.ModTimeNS == modNS {
+					prev.ObjID = iden.ObjID
+					prev.GenCount = iden.GenCount
+					manifest.Files[rel] = prev
+					return nil
+				}
+				sum, err := hashFileSHA256(path, size >= noCacheHashThreshold)
 				if err != nil {
 					return err
 				}
 				if sum == prev.SHA256 {
+					prev.ObjID = iden.ObjID
+					prev.GenCount = iden.GenCount
+					prev.ModTimeNS = modNS
 					manifest.Files[rel] = prev
 					return nil
 				}
-				return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, sum, &manifest)
+				return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
 			}
 		}
 
-		sum, err := hashFileSHA256(path)
+		sum, err := hashFileSHA256(path, size >= noCacheHashThreshold)
 		if err != nil {
 			return err
 		}
-		return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, sum, &manifest)
+		return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
 	})
 	if walkErr != nil {
 		_ = os.RemoveAll(staging)
@@ -330,7 +319,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	return nil
 }
 
-func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS int64, mode os.FileMode, sum string, manifest *Manifest) error {
+func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS int64, mode os.FileMode, objID uint64, genCount uint32, sum string, manifest *Manifest) error {
 	dstFile := filepath.Join(snapRoot, deltaFilesSubdir, relNative)
 	if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
 		return err
@@ -346,6 +335,8 @@ func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS in
 		Size:      size,
 		ModTimeNS: modNS,
 		Mode:      mode,
+		ObjID:     objID,
+		GenCount:  genCount,
 		SHA256:    sum,
 	}
 	manifest.Changed = append(manifest.Changed, rel)
@@ -462,56 +453,72 @@ func (s *Store) promoteReferencesBeforeDelete(targetID string) error {
 	return nil
 }
 
+// walkDirBulk traverses root using XNU getattrlistbulk(2) via xnu.ReadDirIdentities,
+// eliminating per-file lstat(2) syscalls while honoring IgnoreMatcher pruning.
+func walkDirBulk(root string, matcher *IgnoreMatcher, fn func(absPath, relNative string, entry xnu.BulkEntry) error) error {
+	return walkDirBulkRec(root, "", matcher, fn)
+}
+
+func walkDirBulkRec(absDir, relPrefix string, matcher *IgnoreMatcher, fn func(absPath, relNative string, entry xnu.BulkEntry) error) error {
+	entries, err := xnu.ReadDirIdentities(absDir)
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	for _, entry := range entries {
+		relNative := entry.Name
+		if relPrefix != "" {
+			relNative = filepath.Join(relPrefix, entry.Name)
+		}
+		isDir := entry.Identity.IsDir && !entry.Identity.IsSymlink
+		if matcher != nil && matcher.MatchPath(relNative, isDir) {
+			continue
+		}
+		absPath := filepath.Join(absDir, entry.Name)
+		if isDir {
+			if err := walkDirBulkRec(absPath, relNative, matcher, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fn(absPath, relNative, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, error) {
 	files := make(map[string]FileEntry)
 	matcher := NewIgnoreMatcher(root, opts)
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		relNative, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		if relNative == "." {
-			return nil
-		}
-		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
-		if matcher.MatchPath(relNative, isDir) {
-			if isDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isDir {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
+	err := walkDirBulk(root, matcher, func(path, relNative string, entry xnu.BulkEntry) error {
 		rel := filepath.ToSlash(relNative)
-		if d.Type()&os.ModeSymlink != 0 {
+		iden := entry.Identity
+		if iden.IsSymlink {
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
 			files[rel] = FileEntry{
 				SourceID: sourceID,
-				Mode:     info.Mode(),
+				Mode:     iden.Mode,
+				ObjID:    iden.ObjID,
+				GenCount: iden.GenCount,
 				Symlink:  target,
 			}
 			return nil
 		}
-		sum, err := hashFileSHA256(path)
+		sum, err := hashFileSHA256(path, iden.Size >= noCacheHashThreshold)
 		if err != nil {
 			return err
 		}
 		files[rel] = FileEntry{
 			SourceID:  sourceID,
-			Size:      info.Size(),
-			ModTimeNS: info.ModTime().UnixNano(),
-			Mode:      info.Mode().Perm(),
+			Size:      iden.Size,
+			ModTimeNS: iden.ModTime.UnixNano(),
+			Mode:      iden.Mode.Perm(),
+			ObjID:     iden.ObjID,
+			GenCount:  iden.GenCount,
 			SHA256:    sum,
 		}
 		return nil
@@ -522,12 +529,16 @@ func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, 
 	return files, nil
 }
 
-func hashFileSHA256(path string) (string, error) {
+func hashFileSHA256(path string, noCache bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+
+	if noCache {
+		_ = xnu.SetNoCache(f, true)
+	}
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
