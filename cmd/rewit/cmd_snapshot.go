@@ -128,6 +128,18 @@ func runSnapshot(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "archived %s -> %s\n", rest[0], rest[1])
 		return nil
 
+	case "space":
+		stats, err := store.SpaceStats()
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(stats)
+		}
+		fmt.Fprintf(stdout, "files=%d logical=%d allocated=%d unique_physical=%d shared_cow=%d\n",
+			stats.Files, stats.LogicalBytes, stats.AllocatedBytes, stats.UniquePhysicalBytes, stats.SharedCOWBytes)
+		return nil
+
 	case "prune":
 		if *keepFlag >= 0 {
 			pruned, err := store.PruneKeep(*keepFlag, *dryRun)

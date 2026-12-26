@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRenameExclAndRenameSwap(t *testing.T) {
@@ -315,5 +317,44 @@ func TestFSEventsWatcher_RecursiveSubdir(t *testing.T) {
 		// Received FSEvents notification for deep subdirectory write.
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for FSEvents notification on deep subdirectory write")
+	}
+}
+
+func TestQueryVolumeCapsAndAPFSCOWSpace(t *testing.T) {
+	dir := t.TempDir()
+	caps, err := QueryVolumeCaps(dir)
+	if err != nil {
+		t.Fatalf("QueryVolumeCaps: %v", err)
+	}
+	if caps.FSType != "apfs" || !caps.Clone || !caps.RenameSwap || !caps.RenameExcl {
+		t.Fatalf("expected APFS volume capabilities, got %+v", caps)
+	}
+
+	// Write a 64 KiB file and create an APFS COW clone of it in the same dir.
+	src := filepath.Join(dir, "orig.bin")
+	clone := filepath.Join(dir, "clone.bin")
+	payload := bytes.Repeat([]byte("APFS-COW-BLOCK-"), 4096) // ~60 KiB
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Clonefile(src, clone, 0); err != nil {
+		t.Fatalf("clonefile: %v", err)
+	}
+
+	stats, err := ComputeAPFSSpace(dir)
+	if err != nil {
+		t.Fatalf("ComputeAPFSSpace: %v", err)
+	}
+	if stats.Files != 2 {
+		t.Fatalf("expected 2 files, got %+v", stats)
+	}
+	if stats.LogicalBytes != int64(2*len(payload)) {
+		t.Fatalf("unexpected logical bytes: got=%d want=%d", stats.LogicalBytes, 2*len(payload))
+	}
+	if stats.SharedCOWBytes <= 0 {
+		t.Fatalf("expected SharedCOWBytes > 0 for APFS clonefile pair, got %+v", stats)
+	}
+	if stats.UniquePhysicalBytes >= stats.LogicalBytes {
+		t.Fatalf("expected UniquePhysicalBytes < LogicalBytes due to COW sharing, got %+v", stats)
 	}
 }

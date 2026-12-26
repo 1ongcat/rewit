@@ -337,7 +337,7 @@ func (s *RevisionStore) PurgeExpiredTombstones(now time.Time, dryRun bool) (Tomb
 		now = time.Now().UTC()
 	}
 	rep := TombstonePurgeReport{DryRun: dryRun}
-	entries, err := os.ReadDir(s.TombstonesDir)
+	entries, err := xnu.ReadDirIdentities(s.TombstonesDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return rep, nil
 	}
@@ -346,10 +346,10 @@ func (s *RevisionStore) PurgeExpiredTombstones(now time.Time, dryRun bool) (Tomb
 	}
 
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+		if de.Identity.IsDir || !strings.HasSuffix(de.Name, ".json") {
 			continue
 		}
-		p := filepath.Join(s.TombstonesDir, de.Name())
+		p := filepath.Join(s.TombstonesDir, de.Name)
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			continue

@@ -11,12 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
 	"rewit/internal/dag"
 	"rewit/internal/snapshot"
 	"rewit/internal/telemetry"
 	"rewit/internal/truth"
+	"rewit/internal/xnu"
 )
 
 // CheckStatus represents the result level of a single doctor check.
@@ -338,19 +337,19 @@ func Doctor(ws string) (DoctorReport, error) {
 		rep.Checks = append(rep.Checks, c)
 	}
 
-	// 1. APFS clonefile probe on workspace.
-	if err := probeClonefile(absWS); err != nil {
+	// 1. Read-only APFS volume capability check via getattrlist(ATTR_VOL_CAPABILITIES).
+	if detail, err := probeClonefile(absWS); err != nil {
 		add(CheckResult{
 			Name:   "apfs_clonefile",
 			Status: StatusFail,
 			Detail: err.Error(),
-			Hint:   "workspace must be on a writable APFS volume",
+			Hint:   "workspace must be on an APFS volume supporting clonefile(2)",
 		})
 	} else {
 		add(CheckResult{
 			Name:   "apfs_clonefile",
 			Status: StatusOK,
-			Detail: "APFS clonefile(2) zero-copy verified",
+			Detail: detail,
 		})
 	}
 
@@ -487,22 +486,16 @@ func Doctor(ws string) (DoctorReport, error) {
 	return rep, nil
 }
 
-func probeClonefile(ws string) error {
-	probeDir, err := os.MkdirTemp(ws, ".rewit-doctor-*")
+func probeClonefile(ws string) (string, error) {
+	caps, err := xnu.QueryVolumeCaps(ws)
 	if err != nil {
-		return fmt.Errorf("create probe dir: %w", err)
+		return "", fmt.Errorf("query volume capabilities: %w", err)
 	}
-	defer os.RemoveAll(probeDir)
-
-	src := filepath.Join(probeDir, "src")
-	dst := filepath.Join(probeDir, "dst")
-	if err := os.WriteFile(src, []byte("probe"), 0o600); err != nil {
-		return fmt.Errorf("write probe file: %w", err)
+	if !caps.Clone {
+		return "", fmt.Errorf("volume %s (%s) does not support VOL_CAP_INT_CLONE", caps.MountPoint, caps.FSType)
 	}
-	if err := unix.Clonefile(src, dst, 0); err != nil {
-		return fmt.Errorf("clonefile(2) failed: %w", err)
-	}
-	return nil
+	return fmt.Sprintf("%s (%s): clone=%v rename_swap=%v rename_excl=%v decmpfs=%v",
+		caps.FSType, caps.MountPoint, caps.Clone, caps.RenameSwap, caps.RenameExcl, caps.DecmpfsCompression), nil
 }
 
 func fileContains(path, substr string) bool {

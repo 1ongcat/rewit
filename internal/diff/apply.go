@@ -11,6 +11,7 @@ import (
 
 	"rewit/internal/dag"
 	"rewit/internal/snapshot"
+	"rewit/internal/xnu"
 )
 
 // ErrMergeConflict is returned when ApplyNodes encounters a merge conflict under
@@ -260,7 +261,7 @@ func applyOrMergeFile(
 		if st, err := os.Stat(currPath); err == nil {
 			mode = st.Mode().Perm()
 		}
-		if err := os.WriteFile(currPath, merged, mode); err != nil {
+		if err := xnu.AtomicWriteFile(currPath, merged, mode); err != nil {
 			return err
 		}
 		report.Merged = append(report.Merged, f.Path)
@@ -281,7 +282,7 @@ func applyOrMergeFile(
 	if st, err := os.Stat(currPath); err == nil {
 		mode = st.Mode().Perm()
 	}
-	if err := os.WriteFile(currPath, merged, mode); err != nil {
+	if err := xnu.AtomicWriteFile(currPath, merged, mode); err != nil {
 		return err
 	}
 	report.Conflicts = append(report.Conflicts, ConflictFile{

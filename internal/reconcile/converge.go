@@ -198,7 +198,7 @@ func Converge(ctx context.Context, opts Options) (Report, error) {
 					if err := snapStore.Compress(snap.ID); err != nil {
 						return rep, fmt.Errorf("reconcile: compress %s: %w", snap.ID, err)
 					}
-					if err := os.WriteFile(marker, []byte(now.Format(time.RFC3339)+"\n"), 0o644); err != nil {
+					if err := xnu.AtomicWriteFile(marker, []byte(now.Format(time.RFC3339)+"\n"), 0o644); err != nil {
 						return rep, fmt.Errorf("reconcile: write compressed marker %s: %w", snap.ID, err)
 					}
 				}
@@ -261,7 +261,7 @@ func compressedMarkerPath(snapshotsDir, snapID string) string {
 }
 
 func cleanOrphanTmp(tmpDir string, now time.Time, ttl time.Duration, dryRun bool) ([]string, time.Time, error) {
-	entries, err := os.ReadDir(tmpDir)
+	entries, err := xnu.ReadDirIdentities(tmpDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, time.Time{}, nil
 	}
@@ -272,19 +272,15 @@ func cleanOrphanTmp(tmpDir string, now time.Time, ttl time.Duration, dryRun bool
 	var cleaned []string
 	var nextDue time.Time
 	for _, entry := range entries {
-		full := filepath.Join(tmpDir, entry.Name())
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		dueAt := info.ModTime().UTC().Add(ttl)
+		full := filepath.Join(tmpDir, entry.Name)
+		dueAt := entry.Identity.ModTime.UTC().Add(ttl)
 		if !now.Before(dueAt) {
 			if !dryRun {
 				if err := os.RemoveAll(full); err != nil {
-					return nil, time.Time{}, fmt.Errorf("reconcile: remove orphan %s: %w", entry.Name(), err)
+					return nil, time.Time{}, fmt.Errorf("reconcile: remove orphan %s: %w", entry.Name, err)
 				}
 			}
-			cleaned = append(cleaned, entry.Name())
+			cleaned = append(cleaned, entry.Name)
 		} else if nextDue.IsZero() || dueAt.Before(nextDue) {
 			nextDue = dueAt
 		}

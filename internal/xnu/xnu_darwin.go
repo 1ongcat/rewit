@@ -212,6 +212,7 @@ type FileIdentity struct {
 	ObjID     uint64      `json:"obj_id"`
 	GenCount  uint32      `json:"gen_count"`
 	Size      int64       `json:"size"`
+	AllocSize int64       `json:"alloc_size,omitempty"`
 	ModTime   time.Time   `json:"mod_time"`
 	Mode      os.FileMode `json:"mode,omitempty"`
 	IsDir     bool        `json:"is_dir"`
@@ -274,7 +275,8 @@ func StatIdentity(path string) (FileIdentity, error) {
 	//   ATTR_CMN_MODTIME    (0x00000400) -> timespec { int64, int64 } (16)
 	//   ATTR_CMN_ACCESSMASK (0x00020000) -> uint32 (4)
 	//   ATTR_CMN_GEN_COUNT  (0x00080000) -> uint32 (4)
-	// FileAttr:
+	// FileAttr (canonical bit order):
+	//   ATTR_FILE_ALLOCSIZE  (0x00000004) -> int64 (8) [only present for regular files]
 	//   ATTR_FILE_DATALENGTH (0x00000200) -> int64 (8) [only present for regular files]
 	al := attrlist{
 		BitmapCount: unix.ATTR_BIT_MAP_COUNT,
@@ -283,7 +285,7 @@ func StatIdentity(path string) (FileIdentity, error) {
 			unix.ATTR_CMN_MODTIME |
 			unix.ATTR_CMN_ACCESSMASK |
 			unix.ATTR_CMN_GEN_COUNT,
-		FileAttr: unix.ATTR_FILE_DATALENGTH,
+		FileAttr: unix.ATTR_FILE_ALLOCSIZE | unix.ATTR_FILE_DATALENGTH,
 	}
 	var buf [128]byte
 	_, _, errno := unix.Syscall6(
@@ -299,7 +301,7 @@ func StatIdentity(path string) (FileIdentity, error) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: %w", path, errno)
 	}
 
-	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + accessmask (4) + gencount (4) [+ datalength (8)]
+	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + accessmask (4) + gencount (4) [+ allocsize (8) + datalength (8)]
 	totalLen := int(binary.LittleEndian.Uint32(buf[0:4]))
 	if totalLen < 40 || totalLen > len(buf) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: unexpected length %d", path, totalLen)
@@ -320,8 +322,9 @@ func StatIdentity(path string) (FileIdentity, error) {
 		IsSymlink: objType == vlnk,
 		IsRegular: objType == vreg,
 	}
-	if !fi.IsDir && totalLen >= 48 {
-		fi.Size = int64(binary.LittleEndian.Uint64(buf[40:48]))
+	if !fi.IsDir && totalLen >= 56 {
+		fi.AllocSize = int64(binary.LittleEndian.Uint64(buf[40:48]))
+		fi.Size = int64(binary.LittleEndian.Uint64(buf[48:56]))
 	}
 	return fi, nil
 }
@@ -343,6 +346,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 	//   ATTR_CMN_MODTIME        (0x00000400) -> timespec (16 bytes)
 	//   ATTR_CMN_ACCESSMASK     (0x00020000) -> uint32 (4 bytes)
 	//   ATTR_CMN_GEN_COUNT      (0x00080000) -> uint32 (4 bytes)
+	//   ATTR_FILE_ALLOCSIZE     (0x00000004) -> int64 (8 bytes, only if returned.FileAttr has it)
 	//   ATTR_FILE_DATALENGTH    (0x00000200) -> int64 (8 bytes, only if returned.FileAttr has it)
 	al := attrlist{
 		BitmapCount: unix.ATTR_BIT_MAP_COUNT,
@@ -353,7 +357,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 			unix.ATTR_CMN_MODTIME |
 			unix.ATTR_CMN_ACCESSMASK |
 			unix.ATTR_CMN_GEN_COUNT,
-		FileAttr: unix.ATTR_FILE_DATALENGTH,
+		FileAttr: unix.ATTR_FILE_ALLOCSIZE | unix.ATTR_FILE_DATALENGTH,
 	}
 
 	buf := make([]byte, 32*1024)
@@ -450,6 +454,12 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 				pos += 4
 			}
 
+			var allocSize int64
+			if retFile&unix.ATTR_FILE_ALLOCSIZE != 0 && pos+8 <= len(rec) {
+				allocSize = int64(binary.LittleEndian.Uint64(rec[pos : pos+8]))
+				pos += 8
+			}
+
 			var size int64
 			if retFile&unix.ATTR_FILE_DATALENGTH != 0 && pos+8 <= len(rec) {
 				size = int64(binary.LittleEndian.Uint64(rec[pos : pos+8]))
@@ -464,6 +474,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 					ObjID:     objID,
 					GenCount:  genCount,
 					Size:      size,
+					AllocSize: allocSize,
 					ModTime:   modTime,
 					Mode:      fileModeFromAttr(objType, accessMask),
 					IsDir:     objType == vdir,

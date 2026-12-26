@@ -306,7 +306,7 @@ func (s *Store) Get(id string) (Info, error) {
 
 // List returns all snapshots in the store ordered by CreatedAt ascending (then ID).
 func (s *Store) List() ([]Info, error) {
-	entries, err := os.ReadDir(s.SnapshotsDir)
+	entries, err := xnu.ReadDirIdentities(s.SnapshotsDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -316,10 +316,10 @@ func (s *Store) List() ([]Info, error) {
 
 	var infos []Info
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		if !entry.Identity.IsDir || strings.HasPrefix(entry.Name, ".") {
 			continue
 		}
-		info, err := s.Get(entry.Name())
+		info, err := s.Get(entry.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -333,6 +333,13 @@ func (s *Store) List() ([]Info, error) {
 		return infos[i].ID < infos[j].ID
 	})
 	return infos, nil
+}
+
+// SpaceStats computes logical, allocated, deduplicated unique physical, and
+// shared APFS COW bytes across the snapshot store using getattrlistbulk(2)
+// (ATTR_FILE_ALLOCSIZE) and fcntl(F_LOG2PHYS_EXT).
+func (s *Store) SpaceStats() (xnu.APFSSpaceStats, error) {
+	return xnu.ComputeAPFSSpace(s.SnapshotsDir)
 }
 
 // Delete removes snapshot id from the store after promoting any files still

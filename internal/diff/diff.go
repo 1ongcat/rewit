@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"rewit/internal/dag"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/xnu"
 )
 
 // DeltaStatus represents the change type of a file or tool invocation.
@@ -281,58 +281,66 @@ func toolKey(rec replay.ToolIO) string {
 	return replay.HashInput(rec.ToolName, rec.Input)
 }
 
+const diffNoCacheThreshold = 64 * 1024
+
 func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry, error) {
 	entries := make(map[string]fileEntry)
 	matcher := snapshot.NewIgnoreMatcher(root, snapshot.Options{Ignore: extraIgnore})
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(root, path)
+	var walk func(absDir, relPrefix string) error
+	walk = func(absDir, relPrefix string) error {
+		bulk, err := xnu.ReadDirIdentities(absDir)
 		if err != nil {
 			return err
 		}
-		if rel == "." {
-			return nil
-		}
-		isDir := d.IsDir() && d.Type()&os.ModeSymlink == 0
-		if matcher.MatchPath(rel, isDir) {
-			if isDir {
-				return filepath.SkipDir
+		sort.Slice(bulk, func(i, j int) bool { return bulk[i].Name < bulk[j].Name })
+		for _, item := range bulk {
+			rel := item.Name
+			if relPrefix != "" {
+				rel = filepath.Join(relPrefix, item.Name)
 			}
-			return nil
-		}
-		if isDir {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(path)
+			isDir := item.Identity.IsDir && !item.Identity.IsSymlink
+			if matcher.MatchPath(rel, isDir) {
+				continue
+			}
+			path := filepath.Join(absDir, item.Name)
+			if isDir {
+				if err := walk(path, rel); err != nil {
+					return err
+				}
+				continue
+			}
+			if item.Identity.IsSymlink {
+				target, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				sum := sha256.Sum256([]byte("symlink:" + target))
+				entries[filepath.ToSlash(rel)] = fileEntry{
+					hash: hex.EncodeToString(sum[:]),
+					size: int64(len(target)),
+				}
+				continue
+			}
+			digest, size, err := hashFile(path, item.Identity.Size >= diffNoCacheThreshold)
 			if err != nil {
 				return err
 			}
-			sum := sha256.Sum256([]byte("symlink:" + target))
-			entries[filepath.ToSlash(rel)] = fileEntry{
-				hash: hex.EncodeToString(sum[:]),
-				size: int64(len(target)),
-			}
-			return nil
+			entries[filepath.ToSlash(rel)] = fileEntry{hash: digest, size: size}
 		}
-		digest, size, err := hashFile(path)
-		if err != nil {
-			return err
-		}
-		entries[filepath.ToSlash(rel)] = fileEntry{hash: digest, size: size}
 		return nil
-	})
-	return entries, err
+	}
+	return entries, walk(root, "")
 }
 
-func hashFile(path string) (string, int64, error) {
+func hashFile(path string, noCache bool) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	if noCache {
+		_ = xnu.SetNoCache(f, true)
+	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, f)

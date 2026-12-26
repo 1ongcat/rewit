@@ -20,6 +20,7 @@ import (
 	"rewit/internal/dag"
 	"rewit/internal/flock"
 	"rewit/internal/snapshot"
+	"rewit/internal/xnu"
 )
 
 const (
@@ -268,7 +269,7 @@ func (s *FileStore) SyncLessonsFile(workspaceRoot string) (string, int, error) {
 		return "", 0, fmt.Errorf("truth: create lessons dir: %w", err)
 	}
 	content := s.FormatLessonsMarkdown()
-	if err := os.WriteFile(lessonsPath, []byte(content), 0o644); err != nil {
+	if err := xnu.AtomicWriteFile(lessonsPath, []byte(content), 0o644); err != nil {
 		return "", 0, fmt.Errorf("truth: write lessons file: %w", err)
 	}
 	return lessonsPath, len(pinned), nil
