@@ -48,3 +48,40 @@ install: build
 
 clean:
     rm -rf bin
+
+# Fast changed-only pre-commit gate (Go + Shell + Spellcheck)
+preflight:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    changed=("${(@f)$(git diff --name-only --cached --diff-filter=ACMR; git diff --name-only --diff-filter=ACMR)}")
+    changed=(${(u)changed:#})
+    filtered=()
+    for f in "${changed[@]}"; do
+        case "$f" in
+            .rewit/*|vendor/*|bin/*) continue ;;
+        esac
+        [ -f "$f" ] && filtered+=("$f")
+    done
+    (( ${#filtered[@]} == 0 )) && { echo "preflight: no changes"; exit 0; }
+
+    go_files=(${(M)filtered:#*.go})
+    if (( ${#go_files[@]} > 0 )); then
+        unformatted="$(gofmt -l "${go_files[@]}")"
+        if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+        fi
+        go vet ./...
+        staticcheck ./...
+        go test ./...
+    fi
+
+    sh_files=(${(M)filtered:#(*.sh|.githooks/*)})
+    if (( ${#sh_files[@]} > 0 )); then
+        shfmt -d "${sh_files[@]}"
+        shellcheck "${sh_files[@]}"
+    fi
+
+    typos "${filtered[@]}"
+    echo "preflight: all checks passed"

@@ -31,8 +31,9 @@
 
 ## 開發與驗證規範
 
-1. **驗證指令**：修改任何 Go 檔案後，一律執行 `just check`（依序執行 `gofmt -l`、`go vet ./...`、`staticcheck ./...`、`go test -v ./...`）；並可視需要搭配 `just test-race` 與 `just vuln`。
-2. **編譯與安裝**：使用 `just build`（已帶 `-trimpath -ldflags="-s -w"` 產出 `bin/rewit`），或使用 `just install` 編譯並更新至 `~/.local/bin/rewit`。
+1. **驗證指令**：提交前由 `just preflight`（`.githooks/pre-commit`，`SKIP_PREFLIGHT=1` 可略過）自動把關；完整檢查一律執行 `just check`（依序執行 `gofmt -l`、`go vet ./...`、`staticcheck ./...`、`go test -v ./...`），並可視需要搭配 `just test-race` 與 `just vuln`。
+2. **架構決策**：修改核心架構前先查閱 `docs/decisions.md`（Why-NOT 決策紀錄）；反直覺實作請在上方加註 `// WHY:`。
+3. **編譯與安裝**：使用 `just build`（已帶 `-trimpath -ldflags="-s -w"` 產出 `bin/rewit`），或使用 `just install` 編譯並更新至 `~/.local/bin/rewit`。
 3. **APFS `clonefile(2)` 與忽略邊界**：
    - `CloneWorkspace` / `RestoreWorkspace` 的來源與目標必須位於**同一 APFS volume**（跨 volume 會觸發 `EXDEV`）。
    - 所有快照與還原操作**不得**修改或覆寫頂層 `.git` 與 `.rewit`（永遠保護，不可被取消忽略）。

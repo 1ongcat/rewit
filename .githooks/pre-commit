@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+set -eu
+# Allow explicit bypass for WIP commits: SKIP_PREFLIGHT=1 git commit ...
+if [ "${SKIP_PREFLIGHT:-0}" = "1" ]; then
+	exit 0
+fi
+exec just preflight
