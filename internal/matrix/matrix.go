@@ -28,20 +28,21 @@ type Variant struct {
 
 // VariantResult captures the execution outcome and state diff for one variant.
 type VariantResult struct {
-	Label    string            `json:"label"`
-	Branch   string            `json:"branch"`
-	Command  string            `json:"command"`
-	WorkDir  string            `json:"work_dir,omitempty"`
-	Step     dag.StepNode      `json:"step"`
-	ToolIO   replay.ToolIO     `json:"tool_io"`
-	ExitCode int               `json:"exit_code"`
-	Reward   float64           `json:"reward"`
-	Duration time.Duration     `json:"duration"`
-	Rusage   *xnu.ProcRusage   `json:"rusage,omitempty"`
-	Output   string            `json:"output"`
-	Diff     diff.TimelineDiff `json:"diff"`
-	Promoted bool              `json:"promoted,omitempty"`
-	Error    string            `json:"error,omitempty"`
+	Label      string            `json:"label"`
+	Branch     string            `json:"branch"`
+	Command    string            `json:"command"`
+	WorkDir    string            `json:"work_dir,omitempty"`
+	WarmCaches []string          `json:"warm_caches,omitempty"`
+	Step       dag.StepNode      `json:"step"`
+	ToolIO     replay.ToolIO     `json:"tool_io"`
+	ExitCode   int               `json:"exit_code"`
+	Reward     float64           `json:"reward"`
+	Duration   time.Duration     `json:"duration"`
+	Rusage     *xnu.ProcRusage   `json:"rusage,omitempty"`
+	Output     string            `json:"output"`
+	Diff       diff.TimelineDiff `json:"diff"`
+	Promoted   bool              `json:"promoted,omitempty"`
+	Error      string            `json:"error,omitempty"`
 }
 
 // Report summarizes a parallel counterfactual matrix run.
@@ -55,17 +56,19 @@ type Report struct {
 
 // Options configures a counterfactual matrix execution.
 type Options struct {
-	BaseNode    dag.StepNode
-	Variants    []Variant
-	SnapStore   *snapshot.Store
-	DAGStore    *dag.FileStore
-	ReplayStore *replay.FileStore
-	TruthStore  *truth.FileStore
-	Ignore      map[string]bool
-	Promote     string // "" | "auto" | <label-or-branch>
-	Cleanup     bool
-	Sandbox     SandboxOptions
-	RubricGroup *diff.RubricGroup
+	BaseNode      dag.StepNode
+	Variants      []Variant
+	SnapStore     *snapshot.Store
+	DAGStore      *dag.FileStore
+	ReplayStore   *replay.FileStore
+	TruthStore    *truth.FileStore
+	Ignore        map[string]bool
+	WarmCache     bool
+	WarmCacheDirs []string
+	Promote       string // "" | "auto" | <label-or-branch>
+	Cleanup       bool
+	Sandbox       SandboxOptions
+	RubricGroup   *diff.RubricGroup
 }
 
 // Run executes all variants in parallel on APFS COW forked worktrees.
@@ -202,6 +205,15 @@ func runVariant(ctx context.Context, opts Options, v Variant, branchName, tmpRoo
 		return res
 	}
 	res.WorkDir = workDir
+
+	if opts.WarmCache || len(opts.WarmCacheDirs) > 0 {
+		cloned, err := opts.SnapStore.CloneWarmCaches(workDir, opts.WarmCacheDirs)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.WarmCaches = cloned
+	}
 
 	if _, err := opts.DAGStore.Fork(opts.BaseNode.ID, branchName); err != nil {
 		res.Error = err.Error()

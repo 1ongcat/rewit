@@ -473,6 +473,8 @@ func runTry(args []string, stdout, stderr io.Writer) error {
 	seatbelt := fs.Bool("seatbelt", false, "run each variant inside a macOS Seatbelt (.sb) workspace sandbox")
 	denyNetwork := fs.Bool("deny-network", false, "block outbound network inside Seatbelt sandbox (requires -seatbelt)")
 	timeout := fs.Duration("timeout", 0, "per-variant execution timeout (kills entire process group on expiry)")
+	warmCache := fs.Bool("warm-cache", false, "APFS COW-clone ignored build/cache dirs (target/, .build/, node_modules/, etc.) into temporary forked worktrees")
+	warmCacheDirs := fs.String("warm-cache-dirs", "", "comma-separated workspace-relative cache dirs to warm-clone (implies -warm-cache)")
 	rubricFile := fs.String("rubric", "", "optional RubricGroup JSON file for Shared-Rubric multi-candidate evaluation")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -548,15 +550,17 @@ func runTry(args []string, stdout, stderr io.Writer) error {
 	}
 
 	rep, err := matrix.Run(context.Background(), matrix.Options{
-		BaseNode:    baseNode,
-		Variants:    variants,
-		SnapStore:   snapStore,
-		DAGStore:    dagStore,
-		ReplayStore: replayStore,
-		TruthStore:  truthStore,
-		Ignore:      parseOptions(*ignoreFlag).Ignore,
-		Promote:     *promote,
-		Cleanup:     *cleanup,
+		BaseNode:      baseNode,
+		Variants:      variants,
+		SnapStore:     snapStore,
+		DAGStore:      dagStore,
+		ReplayStore:   replayStore,
+		TruthStore:    truthStore,
+		Ignore:        parseOptions(*ignoreFlag).Ignore,
+		WarmCache:     *warmCache,
+		WarmCacheDirs: splitCSV(*warmCacheDirs),
+		Promote:       *promote,
+		Cleanup:       *cleanup,
 		Sandbox: matrix.SandboxOptions{
 			EnableSeatbelt: *seatbelt,
 			DenyNetwork:    *denyNetwork,

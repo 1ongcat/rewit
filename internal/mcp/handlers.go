@@ -351,14 +351,16 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			}
 		}
 		rep, err := matrix.Run(ctx, matrix.Options{
-			BaseNode:    baseNode,
-			Variants:    variants,
-			SnapStore:   snapStore,
-			DAGStore:    dagStore,
-			ReplayStore: replayStore,
-			TruthStore:  truthStore,
-			Promote:     strArg(args, "promote"),
-			Cleanup:     true,
+			BaseNode:      baseNode,
+			Variants:      variants,
+			SnapStore:     snapStore,
+			DAGStore:      dagStore,
+			ReplayStore:   replayStore,
+			TruthStore:    truthStore,
+			WarmCache:     boolArg(args, "warm_cache"),
+			WarmCacheDirs: strSliceArg(args, "warm_cache_dirs"),
+			Promote:       strArg(args, "promote"),
+			Cleanup:       true,
 		})
 		if err != nil {
 			return errorResult(err)
