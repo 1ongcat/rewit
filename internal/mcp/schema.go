@@ -104,6 +104,7 @@ func toolDefinitions() []toolDef {
 					"promote":         map[string]any{"type": "string"},
 					"warm_cache":      map[string]any{"type": "boolean"},
 					"warm_cache_dirs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"causal":          map[string]any{"type": "boolean"},
 				},
 			},
 		},

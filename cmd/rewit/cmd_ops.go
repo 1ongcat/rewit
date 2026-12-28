@@ -475,6 +475,8 @@ func runTry(args []string, stdout, stderr io.Writer) error {
 	timeout := fs.Duration("timeout", 0, "per-variant execution timeout (kills entire process group on expiry)")
 	warmCache := fs.Bool("warm-cache", false, "APFS COW-clone ignored build/cache dirs (target/, .build/, node_modules/, etc.) into temporary forked worktrees")
 	warmCacheDirs := fs.String("warm-cache-dirs", "", "comma-separated workspace-relative cache dirs to warm-clone (implies -warm-cache)")
+	causalTrace := fs.Bool("causal", false, "capture runtime causality (files read/written, getenv, spawns, net) via librewit_trace.dylib and compute First Divergence")
+	traceLib := fs.String("trace-lib", "", "explicit path to librewit_trace.dylib (defaults to ~/.local/libexec/rewit/librewit_trace.dylib)")
 	rubricFile := fs.String("rubric", "", "optional RubricGroup JSON file for Shared-Rubric multi-candidate evaluation")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -565,6 +567,8 @@ func runTry(args []string, stdout, stderr io.Writer) error {
 			EnableSeatbelt: *seatbelt,
 			DenyNetwork:    *denyNetwork,
 			Timeout:        *timeout,
+			CausalTrace:    *causalTrace,
+			TraceLibPath:   *traceLib,
 		},
 		RubricGroup: rubricGroup,
 	})

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"rewit/internal/causal"
 	"rewit/internal/dag"
 	"rewit/internal/flock"
 	"rewit/internal/snapshot"
@@ -47,6 +48,27 @@ type FileEvidence struct {
 	Path    string `json:"path"`
 	SHA256  string `json:"sha256,omitempty"`
 	Missing bool   `json:"missing,omitempty"`
+}
+
+// EvidenceFromCausality converts workspace files read during a traced execution
+// into FileEvidence entries so ReconcileWithSnapshots automatically invalidates
+// the claim if any runtime dependency drifts.
+func EvidenceFromCausality(rc *causal.RuntimeCausality) []FileEvidence {
+	if rc == nil || len(rc.FilesRead) == 0 {
+		return nil
+	}
+	ev := make([]FileEvidence, 0, len(rc.FilesRead))
+	for _, f := range rc.FilesRead {
+		if !f.Workspace || f.Path == "" {
+			continue
+		}
+		ev = append(ev, FileEvidence{
+			Path:    f.Path,
+			SHA256:  f.SHA256,
+			Missing: f.Missing,
+		})
+	}
+	return ev
 }
 
 // Claim binds a derived fact or memory to the causal step that produced it.

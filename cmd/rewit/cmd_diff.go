@@ -23,6 +23,7 @@ func runDiff(args []string, stdout, stderr io.Writer) error {
 	ws := fs.String("C", ".", "workspace directory")
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
+	causalDiff := fs.Bool("causal", false, "compare recorded runtime causality and report First Divergence")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -56,6 +57,7 @@ func runDiff(args []string, stdout, stderr io.Writer) error {
 	opts := diff.CompareOptions{
 		Ignore:         parseOptions(*ignoreFlag).Ignore,
 		WithStructural: *structural,
+		WithCausal:     *causalDiff,
 	}
 	td, err := diff.CompareNodes(leftNode, rightNode, snapStore, replayStore, opts)
 	if err != nil {
@@ -78,6 +80,25 @@ func runDiff(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "trajectory: exact=%.2f in_order=%.2f any_order=%.2f precision=%.2f recall=%.2f\n",
 			td.Trajectory.ExactMatch, td.Trajectory.InOrderMatch, td.Trajectory.AnyOrderMatch,
 			td.Trajectory.Precision, td.Trajectory.Recall)
+	}
+	if td.Causality != nil {
+		if td.Causality.FirstDivergence != nil {
+			fmt.Fprintf(stdout, "first divergence [%s]: %s\n", td.Causality.FirstDivergence.Kind, td.Causality.FirstDivergence.Summary)
+		} else {
+			fmt.Fprintf(stdout, "causality: no runtime divergence detected\n")
+		}
+		for _, d := range td.Causality.EnvDiffs {
+			fmt.Fprintf(stdout, "  [env] %s\n", d.Summary)
+		}
+		for _, d := range td.Causality.FileReadDiffs {
+			fmt.Fprintf(stdout, "  [file_read] %s\n", d.Summary)
+		}
+		for _, d := range td.Causality.SubprocessDiffs {
+			fmt.Fprintf(stdout, "  [subprocess] %s\n", d.Summary)
+		}
+		for _, d := range td.Causality.NetDiffs {
+			fmt.Fprintf(stdout, "  [net] %s\n", d.Summary)
+		}
 	}
 	return nil
 }

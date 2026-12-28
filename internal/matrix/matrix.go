@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"rewit/internal/causal"
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/replay"
@@ -28,21 +29,22 @@ type Variant struct {
 
 // VariantResult captures the execution outcome and state diff for one variant.
 type VariantResult struct {
-	Label      string            `json:"label"`
-	Branch     string            `json:"branch"`
-	Command    string            `json:"command"`
-	WorkDir    string            `json:"work_dir,omitempty"`
-	WarmCaches []string          `json:"warm_caches,omitempty"`
-	Step       dag.StepNode      `json:"step"`
-	ToolIO     replay.ToolIO     `json:"tool_io"`
-	ExitCode   int               `json:"exit_code"`
-	Reward     float64           `json:"reward"`
-	Duration   time.Duration     `json:"duration"`
-	Rusage     *xnu.ProcRusage   `json:"rusage,omitempty"`
-	Output     string            `json:"output"`
-	Diff       diff.TimelineDiff `json:"diff"`
-	Promoted   bool              `json:"promoted,omitempty"`
-	Error      string            `json:"error,omitempty"`
+	Label      string                   `json:"label"`
+	Branch     string                   `json:"branch"`
+	Command    string                   `json:"command"`
+	WorkDir    string                   `json:"work_dir,omitempty"`
+	WarmCaches []string                 `json:"warm_caches,omitempty"`
+	Step       dag.StepNode             `json:"step"`
+	ToolIO     replay.ToolIO            `json:"tool_io"`
+	ExitCode   int                      `json:"exit_code"`
+	Reward     float64                  `json:"reward"`
+	Duration   time.Duration            `json:"duration"`
+	Rusage     *xnu.ProcRusage          `json:"rusage,omitempty"`
+	Causality  *causal.RuntimeCausality `json:"causality,omitempty"`
+	Output     string                   `json:"output"`
+	Diff       diff.TimelineDiff        `json:"diff"`
+	Promoted   bool                     `json:"promoted,omitempty"`
+	Error      string                   `json:"error,omitempty"`
 }
 
 // Report summarizes a parallel counterfactual matrix run.
@@ -52,6 +54,7 @@ type Report struct {
 	PromotedBranch   string                 `json:"promoted_branch,omitempty"`
 	Reconciled       *truth.ReconcileReport `json:"reconciled,omitempty"`
 	RubricComparison *diff.RubricComparison `json:"rubric_comparison,omitempty"`
+	CausalityDiff    *causal.CausalityDiff  `json:"causality_diff,omitempty"`
 }
 
 // Options configures a counterfactual matrix execution.
@@ -135,6 +138,13 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		Results: results,
 	}
 
+	if opts.Sandbox.CausalTrace && len(results) >= 2 {
+		leftIdx, rightIdx := selectCausalPair(results)
+		if results[leftIdx].Causality != nil || results[rightIdx].Causality != nil {
+			rep.CausalityDiff = causal.Compare(results[leftIdx].Causality, results[rightIdx].Causality)
+		}
+	}
+
 	if opts.RubricGroup != nil {
 		verdicts := make(map[string][]diff.RubricVerdict, len(results))
 		for _, r := range results {
@@ -178,6 +188,16 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		winner.Promoted = true
 		rep.PromotedBranch = winner.Branch
 		if opts.TruthStore != nil {
+			if ev := truth.EvidenceFromCausality(winner.Causality); len(ev) > 0 {
+				_, _ = opts.TruthStore.Add(truth.Claim{
+					StepID:     winner.Step.ID,
+					SnapshotID: winner.Step.SnapshotID,
+					Branch:     winner.Branch,
+					Summary:    fmt.Sprintf("try:%s passed (exit=%d): %s", winner.Label, winner.ExitCode, winner.Command),
+					Tags:       []string{"try", "causal"},
+					Evidence:   ev,
+				})
+			}
 			recRep, err := opts.TruthStore.ReconcileWithSnapshots(opts.DAGStore, opts.SnapStore, winner.Step.ID)
 			if err != nil {
 				return rep, fmt.Errorf("matrix: reconcile truth: %w", err)
@@ -221,12 +241,13 @@ func runVariant(ctx context.Context, opts Options, v Variant, branchName, tmpRoo
 	}
 
 	start := time.Now()
-	out, exitCode, ru, execErr := ExecSandboxed(ctx, workDir, v.Command, opts.Sandbox)
+	out, exitCode, ru, rc, execErr := ExecSandboxedWithCausality(ctx, workDir, v.Command, opts.Sandbox)
 	dur := time.Since(start)
 	res.Output = out
 	res.ExitCode = exitCode
 	res.Duration = dur
 	res.Rusage = ru
+	res.Causality = rc
 	if execErr != nil && exitCode == 0 {
 		res.ExitCode = 1
 	}
@@ -255,12 +276,13 @@ func runVariant(ctx context.Context, opts Options, v Variant, branchName, tmpRoo
 	res.Step = stepNode
 
 	rec, err := opts.ReplayStore.Record(replay.ToolIO{
-		StepID:   stepNode.ID,
-		ToolName: "try",
-		Input:    v.Command,
-		Output:   out,
-		ExitCode: res.ExitCode,
-		Duration: dur,
+		StepID:    stepNode.ID,
+		ToolName:  "try",
+		Input:     v.Command,
+		Output:    out,
+		ExitCode:  res.ExitCode,
+		Duration:  dur,
+		Causality: rc,
 	})
 	if err != nil {
 		res.Error = err.Error()
@@ -277,6 +299,23 @@ func runVariant(ctx context.Context, opts Options, v Variant, branchName, tmpRoo
 	}
 	res.Diff = td
 	return res
+}
+
+func selectCausalPair(results []VariantResult) (int, int) {
+	passIdx, failIdx := -1, -1
+	for i, r := range results {
+		if r.Error == "" && r.ExitCode == 0 {
+			if passIdx < 0 {
+				passIdx = i
+			}
+		} else if failIdx < 0 {
+			failIdx = i
+		}
+	}
+	if passIdx >= 0 && failIdx >= 0 {
+		return passIdx, failIdx
+	}
+	return 0, 1
 }
 
 func selectWinner(results []VariantResult, promote string) int {
@@ -309,6 +348,9 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "- **Base**: `%s` (`%s`, snap=`%s`)\n", r.Base.ID, r.Base.Branch, r.Base.SnapshotID)
 	if r.PromotedBranch != "" {
 		fmt.Fprintf(&b, "- **Promoted**: `%s`\n", r.PromotedBranch)
+	}
+	if r.CausalityDiff != nil && r.CausalityDiff.FirstDivergence != nil {
+		fmt.Fprintf(&b, "- **First Divergence**: `%s` — %s\n", r.CausalityDiff.FirstDivergence.Kind, r.CausalityDiff.FirstDivergence.Summary)
 	}
 	b.WriteString("\n| Variant | Branch | Exit | Duration | Files (+/~/-) | Promoted |\n")
 	b.WriteString("| :--- | :--- | ---: | ---: | :---: | :---: |\n")

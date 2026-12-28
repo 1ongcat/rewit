@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"rewit/internal/causal"
 	"rewit/internal/dag"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
@@ -31,6 +32,7 @@ const (
 type CompareOptions struct {
 	Ignore         map[string]bool
 	WithStructural bool // Attempt optional `difft --display json` on modified files.
+	WithCausal     bool // Compare recorded RuntimeCausality and compute FirstDivergence.
 }
 
 // FileDelta summarizes a changed path between two timeline snapshots.
@@ -65,17 +67,18 @@ type Summary struct {
 
 // TimelineDiff compares two causal nodes across filesystem and tool I/O state.
 type TimelineDiff struct {
-	LeftNodeID      string             `json:"left_node_id"`
-	RightNodeID     string             `json:"right_node_id"`
-	LeftBranch      string             `json:"left_branch,omitempty"`
-	RightBranch     string             `json:"right_branch,omitempty"`
-	LeftSnapshotID  string             `json:"left_snapshot_id,omitempty"`
-	RightSnapshotID string             `json:"right_snapshot_id,omitempty"`
-	Files           []FileDelta        `json:"files,omitempty"`
-	ToolChanges     []ToolIODelta      `json:"tool_changes,omitempty"`
-	FailedTools     []replay.ToolIO    `json:"failed_tools,omitempty"`
-	Trajectory      *TrajectoryMetrics `json:"trajectory,omitempty"`
-	Summary         Summary            `json:"summary"`
+	LeftNodeID      string                `json:"left_node_id"`
+	RightNodeID     string                `json:"right_node_id"`
+	LeftBranch      string                `json:"left_branch,omitempty"`
+	RightBranch     string                `json:"right_branch,omitempty"`
+	LeftSnapshotID  string                `json:"left_snapshot_id,omitempty"`
+	RightSnapshotID string                `json:"right_snapshot_id,omitempty"`
+	Files           []FileDelta           `json:"files,omitempty"`
+	ToolChanges     []ToolIODelta         `json:"tool_changes,omitempty"`
+	FailedTools     []replay.ToolIO       `json:"failed_tools,omitempty"`
+	Trajectory      *TrajectoryMetrics    `json:"trajectory,omitempty"`
+	Causality       *causal.CausalityDiff `json:"causality,omitempty"`
+	Summary         Summary               `json:"summary"`
 }
 
 type fileEntry struct {
@@ -258,9 +261,25 @@ func CompareNodes(
 			m := EvaluateTrajectory(toolIOToTrajectory(rightIO), toolIOToTrajectory(leftIO))
 			out.Trajectory = &m
 		}
+		if opts.WithCausal {
+			lCausal := latestCausality(leftIO)
+			rCausal := latestCausality(rightIO)
+			if lCausal != nil || rCausal != nil {
+				out.Causality = causal.Compare(lCausal, rCausal)
+			}
+		}
 	}
 
 	return out, nil
+}
+
+func latestCausality(entries []replay.ToolIO) *causal.RuntimeCausality {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Causality != nil {
+			return entries[i].Causality
+		}
+	}
+	return nil
 }
 
 func toolIOToTrajectory(entries []replay.ToolIO) Trajectory {

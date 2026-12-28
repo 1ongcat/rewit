@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"rewit/internal/causal"
 	"rewit/internal/flock"
 )
 
@@ -31,17 +32,18 @@ var ErrStubMiss = errors.New("replay: stub miss (no recorded tool_io)")
 
 // ToolIO captures the input and recorded output of a single tool invocation.
 type ToolIO struct {
-	ID        string            `json:"id,omitempty"`
-	StepID    string            `json:"step_id,omitempty"`
-	ToolName  string            `json:"tool_name"`
-	Input     string            `json:"input"`
-	Env       map[string]string `json:"env,omitempty"`
-	Output    string            `json:"output"`
-	ExitCode  int               `json:"exit_code"`
-	Duration  time.Duration     `json:"duration"`
-	InputHash string            `json:"input_hash,omitempty"`
-	Stubbed   bool              `json:"stubbed,omitempty"`
-	CreatedAt time.Time         `json:"created_at,omitempty"`
+	ID        string                   `json:"id,omitempty"`
+	StepID    string                   `json:"step_id,omitempty"`
+	ToolName  string                   `json:"tool_name"`
+	Input     string                   `json:"input"`
+	Env       map[string]string        `json:"env,omitempty"`
+	Output    string                   `json:"output"`
+	ExitCode  int                      `json:"exit_code"`
+	Duration  time.Duration            `json:"duration"`
+	InputHash string                   `json:"input_hash,omitempty"`
+	Stubbed   bool                     `json:"stubbed,omitempty"`
+	Causality *causal.RuntimeCausality `json:"causality,omitempty"`
+	CreatedAt time.Time                `json:"created_at,omitempty"`
 }
 
 // Mode controls whether a step executes live or replays from recorded ToolIO.

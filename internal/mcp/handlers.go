@@ -361,6 +361,9 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			WarmCacheDirs: strSliceArg(args, "warm_cache_dirs"),
 			Promote:       strArg(args, "promote"),
 			Cleanup:       true,
+			Sandbox: matrix.SandboxOptions{
+				CausalTrace: boolArg(args, "causal"),
+			},
 		})
 		if err != nil {
 			return errorResult(err)

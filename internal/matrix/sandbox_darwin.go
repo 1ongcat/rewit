@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"rewit/internal/causal"
 	"rewit/internal/xnu"
 )
 
@@ -25,6 +26,8 @@ type SandboxOptions struct {
 	EnableSeatbelt bool          `json:"enable_seatbelt,omitempty"`
 	DenyNetwork    bool          `json:"deny_network,omitempty"`
 	Timeout        time.Duration `json:"timeout,omitempty"`
+	CausalTrace    bool          `json:"causal_trace,omitempty"`
+	TraceLibPath   string        `json:"trace_lib_path,omitempty"`
 }
 
 // BuildSeatbeltProfile constructs a minimal macOS Seatbelt (.sb) profile that
@@ -55,6 +58,13 @@ func BuildSeatbeltProfile(workDir string, denyNetwork bool) (string, error) {
 // optionally wrapped with macOS Seatbelt (sandbox-exec -p), kills the entire process
 // group on timeout/cancellation, and returns resource usage telemetry.
 func ExecSandboxed(ctx context.Context, workDir, command string, sb SandboxOptions) (string, int, *xnu.ProcRusage, error) {
+	out, code, ru, _, err := ExecSandboxedWithCausality(ctx, workDir, command, sb)
+	return out, code, ru, err
+}
+
+// ExecSandboxedWithCausality is like ExecSandboxed and additionally captures
+// runtime causality via librewit_trace.dylib when sb.CausalTrace is enabled.
+func ExecSandboxedWithCausality(ctx context.Context, workDir, command string, sb SandboxOptions) (string, int, *xnu.ProcRusage, *causal.RuntimeCausality, error) {
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if sb.Timeout > 0 {
@@ -62,15 +72,37 @@ func ExecSandboxed(ctx context.Context, workDir, command string, sb SandboxOptio
 		defer cancel()
 	}
 
+	var traceFile string
+	execCmd := command
+	if sb.CausalTrace {
+		traceLib, err := causal.FindTraceLib(sb.TraceLibPath)
+		if err != nil {
+			return "", -1, nil, nil, err
+		}
+		tf, err := os.CreateTemp("", "rewit-causal-*.jsonl")
+		if err != nil {
+			return "", -1, nil, nil, fmt.Errorf("matrix: create causal trace file: %w", err)
+		}
+		traceFile = tf.Name()
+		_ = tf.Close()
+		defer func() { _ = os.Remove(traceFile) }()
+
+		// WHY: /bin/zsh is SIP-protected so dyld strips DYLD_INSERT_LIBRARIES
+		// when exec'ing zsh itself. Exporting it inside zsh passes the env vars
+		// intact to all non-SIP child binaries (cargo, go, bun, handmade tools).
+		execCmd = fmt.Sprintf("export DYLD_INSERT_LIBRARIES=%s REWIT_TRACE_OUT=%s; %s",
+			shellQuote(traceLib), shellQuote(traceFile), command)
+	}
+
 	var cmd *exec.Cmd
 	if sb.EnableSeatbelt {
 		profile, err := BuildSeatbeltProfile(workDir, sb.DenyNetwork)
 		if err != nil {
-			return "", -1, nil, err
+			return "", -1, nil, nil, err
 		}
-		cmd = exec.Command("sandbox-exec", "-p", profile, "zsh", "-c", command)
+		cmd = exec.Command("sandbox-exec", "-p", profile, "zsh", "-c", execCmd)
 	} else {
-		cmd = exec.Command("zsh", "-c", command)
+		cmd = exec.Command("zsh", "-c", execCmd)
 	}
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -82,7 +114,7 @@ func ExecSandboxed(ctx context.Context, workDir, command string, sb SandboxOptio
 	cmd.Stderr = &buf
 
 	if err := cmd.Start(); err != nil {
-		return "", -1, nil, fmt.Errorf("matrix: start command: %w", err)
+		return "", -1, nil, nil, fmt.Errorf("matrix: start command: %w", err)
 	}
 
 	pid := cmd.Process.Pid
@@ -104,7 +136,18 @@ func ExecSandboxed(ctx context.Context, workDir, command string, sb SandboxOptio
 	}
 
 	ru := mergeProcRusage(sampledRU, cmd.ProcessState)
-	return buf.String(), exitCode, ru, waitErr
+
+	var rc *causal.RuntimeCausality
+	if traceFile != "" {
+		if parsed, perr := causal.ParseTraceFile(traceFile, workDir); perr == nil {
+			rc = parsed
+		}
+	}
+	return buf.String(), exitCode, ru, rc, waitErr
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // waitForExitAndSampleRusage uses XNU kqueue(EVFILT_PROC, NOTE_EXIT) to detect

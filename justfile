@@ -42,9 +42,14 @@ build:
     fi
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.gitInfo=${git_info}" -o bin/rewit ./cmd/rewit
 
-install: build
-    mkdir -p ~/.local/bin
+build-trace:
+    mkdir -p bin
+    clang -dynamiclib -O2 -Wall -Wextra -fvisibility=hidden -o bin/librewit_trace.dylib sidecar/causetrace/rewit_trace.c
+
+install: build build-trace
+    mkdir -p ~/.local/bin ~/.local/libexec/rewit
     cp bin/rewit ~/.local/bin/rewit
+    cp bin/librewit_trace.dylib ~/.local/libexec/rewit/librewit_trace.dylib
 
 clean:
     rm -rf bin
