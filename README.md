@@ -15,15 +15,19 @@ M1: snapshot  ──▶  M2: dag  ──▶  M3: replay  ──▶  M4: diff  �
 
 | 階段 | 套件 | 職責 | 狀態 |
 | :--- | :--- | :--- | :--- |
-| **M1** | `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`） | 已完成（含 `Store`、APFS 冷壓縮與 CLI） |
+| **M1** | `internal/snapshot` | APFS `clonefile` 零拷貝工作區快照（排除 `.git` / `.rewit`）與 `-warm-cache` O(1) 熱快取借用 | 已完成（含 `Store`、APFS 冷壓縮與 CLI） |
 | **M2** | `internal/dag` | 因果節點模型與 append-only `oplog.jsonl`（`step` / `rewind` / `fork`） | 已完成（含 `FileStore` 與 CLI） |
-| **M3** | `internal/replay` | Tool I/O 錄影與存根重播（凍結非目標隨機變數） | 已完成（含 `FileStore`、`Runner` 與 CLI） |
-| **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案與 Typed Delta 比對 | 已完成（含檔案/ToolIO diff 與 CLI） |
-| **M5** | `internal/truth` | 沿因果邊標記 `stale` / `superseded` 記憶，與未達快照 GC | 已完成（含 `Reconcile`、`GC` 與 CLI） |
+| **M3** | `internal/replay` | Tool I/O 錄影、存根重播與執行期因果證據持久化（`ToolIO.Causality`） | 已完成（含 `FileStore`、`Runner` 與 CLI） |
+| **M4** | `internal/diff` | 平行時間線（`branch_a` vs `branch_b`）檔案、Typed Delta 與 `-causal` First Divergence 比對 | 已完成（含檔案/ToolIO/因果 diff 與 CLI） |
+| **M5** | `internal/truth` | 沿因果邊標記 `stale` / `superseded` 記憶（含 `-causal` 讀取依賴自動綁定），與未達快照 GC | 已完成（含 `Reconcile`、`GC` 與 CLI） |
+| **Runtime** | `internal/causal` + `sidecar/causetrace` | 零 CGO macOS dyld interposer（`librewit_trace.dylib`，僅連結 `libSystem`）與 First Divergence 引擎 | 已完成（整合至 `rewit try -causal` / `diff -causal` / `doctor`） |
 
 ## 常用指令
 
 ```sh
 just --list
 just check
+just install   # 編譯純 Go binary (~/.local/bin/rewit) 與零依賴 sidecar (~/.local/libexec/rewit/librewit_trace.dylib)
 ```
+
+完整 CLI / MCP / Hooks 設定與範例請參閱 [rewit_help.md](rewit_help.md)。

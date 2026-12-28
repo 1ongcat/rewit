@@ -10,7 +10,7 @@
 
 ```sh
 just check     # 依序執行 gofmt / go vet / staticcheck / go test
-just install   # 編譯並安裝至 ~/.local/bin/rewit
+just install   # 編譯並安裝 ~/.local/bin/rewit 與 ~/.local/libexec/rewit/librewit_trace.dylib
 ```
 
 安裝後確認執行檔已在 `PATH` 中：
@@ -106,9 +106,15 @@ rewit replay list -C /path/to/ws -step <step_id>
 ### 平行反事實實驗（`rewit try`）與 Typed State Handoff
 
 ```sh
-# 平行 APFS COW 分支實驗（支援 macOS Seatbelt 沙盒、斷網隔離、PGID 超時清理與 Shared-Rubric 評分）
-rewit try -C /path/to/ws -seatbelt -deny-network -timeout 30s -rubric rubrics.json -promote auto \
+# 平行 APFS COW 分支實驗（支援 -warm-cache 零拷貝借用 target/.build/node_modules 等熱快取、
+# -causal 透過 librewit_trace.dylib 擷取執行期讀寫/getenv/spawn/net 並輸出 First Divergence、
+# macOS Seatbelt 沙盒、斷網隔離、PGID 超時清理與 Shared-Rubric 評分）
+rewit try -C /path/to/ws -warm-cache -causal -seatbelt -deny-network -timeout 30s -promote auto \
   -case a="go test ./..." -case b="go test -race ./..."
+
+# 指定特定快取目錄（含巢狀路徑，自動啟用 -warm-cache）
+rewit try -C /path/to/ws -warm-cache-dirs "target,tools/macui/.build" \
+  -case swift="(cd tools/macui && just check)"
 
 # 產出跨代理 Typed State Handoff（支援 EventActions 轉交控制與 APFS inline xattr STRUCTURED_PROFILE）
 rewit handoff -C /path/to/ws -transfer-to reviewer -transfer-reason "ready for audit" \
@@ -121,8 +127,11 @@ rewit handoff -C /path/to/ws -transfer-to reviewer -transfer-reason "ready for a
 # 比對兩個 step_id 或分支名稱的檔案差異、Tool I/O 變化與確定性 Trajectory 指標
 rewit diff -C /path/to/ws main alt
 
+# 比對兩次執行紀錄的 Runtime Causality 並直接輸出 First Divergence（env / file_read / subprocess / net）
+rewit diff -C /path/to/ws -causal try-a try-b
+
 # 啟用 difft 結構化語法比對並以 JSON 輸出（供 Typed State Handoff 使用）
-rewit diff -C /path/to/ws -structural -json <left_step_or_branch> <right_step_or_branch>
+rewit diff -C /path/to/ws -structural -causal -json <left_step_or_branch> <right_step_or_branch>
 ```
 
 ### 混合檢索與 26 類 Loss Pattern Taxonomy（Search）

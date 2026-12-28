@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"rewit/internal/causal"
 	"rewit/internal/dag"
 	"rewit/internal/snapshot"
 	"rewit/internal/telemetry"
@@ -364,6 +365,22 @@ func Doctor(ws string) (DoctorReport, error) {
 	} else {
 		add(CheckResult{
 			Name:   "rewit_in_path",
+			Status: StatusOK,
+			Detail: p,
+		})
+	}
+
+	// 2b. librewit_trace.dylib causal interposer sidecar.
+	if p, err := causal.FindTraceLib(""); err != nil {
+		add(CheckResult{
+			Name:   "causal_trace_lib",
+			Status: StatusWarn,
+			Detail: "librewit_trace.dylib not found (optional for `rewit try -causal`)",
+			Hint:   "run `just install` in rewit repo to build ~/.local/libexec/rewit/librewit_trace.dylib",
+		})
+	} else {
+		add(CheckResult{
+			Name:   "causal_trace_lib",
 			Status: StatusOK,
 			Detail: p,
 		})
