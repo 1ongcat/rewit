@@ -2,7 +2,7 @@
 
 > **日期**：2026-12-28  
 > **工作區**：`/Volumes/XG6/rewit`  
-> **狀態**：**設計定案（待拍板開放項目後進入 Phase 1 實作）**  
+> **狀態**：**Phase 1–3 已實作並通過驗證（2026-12-29）**  
 > **脈絡定位**：承接 `handmade/docs/plan_hdmd5.md` 的 `#3`（不另開新 repo，直接擴充 `rewit`），並與路線 A1（`/Volumes/XG6/handmade/docs/evalfine.md`）組成 **「平行評測抓退化 → 黑盒子開盒驗屍」** 閉環。
 
 ---
@@ -32,7 +32,7 @@
 ```text
 internal/blackbox/
 ├── model.go              # 統一事件模型 BlackboxEvent / SessionTimeline / Anomaly / SessionDiff
-├── ingest_transcript.go  # 多家 Agent JSONL 串流解析 (Antigravity / Claude Code / Codex)
+├── ingest_transcript.go  # Agent JSONL 串流解析 (預設自動偵測 Antigravity，另支援 Grok/xAI 與通用 JSONL)
 ├── ingest_geminy.go      # geminy --events JSONL 串流解析 (指令 / OSC 133 exit code / CWD)
 ├── merge.go              # 跨源時間軸合併與 rewit step / agy-pcp 時間窗關聯
 ├── diagnose.go           # 零 LLM 確定性 4 類事故自動診斷
@@ -53,7 +53,7 @@ internal/blackbox/
 
 ### 2.2 多源串流匯入器（`ingest_transcript.go` / `ingest_geminy.go` / `merge.go`）
 
-1. **Agent Transcripts**：自動偵測 JSONL schema（Antigravity `transcript.jsonl`、Claude Code、Codex），使用大緩衝 `bufio.Scanner`（支援超長單行 tool output）並對殘缺行採寬容降級（記錄 warning 而不中斷）。
+1. **Agent Transcripts**：預設自動探索本機 **Antigravity `transcript.jsonl`**（`ConversationID` → `ANTIGRAVITY_CONVERSATION_ID` → 最新 brain 紀錄），並支援 **Grok/xAI**（OpenAI-compatible `tool_calls` / `usage`）與通用 JSONL，使用 16MB 大緩衝 `bufio.Scanner` 並對殘缺行寬容降級（記錄 warning 而不中斷）。
 2. **`geminy --events`**：讀取無頭終端機事件流，擷取指令字串、OSC 133 精準 `exit_code`、執行耗時與 CWD 變化。
 3. **`agy-pcp` `telemetry.jsonl`**：直接複用 `telemetry.Load()` 載入 `prefix_drift` 與 cache 命中率。
 4. **`rewit` Steps**：直接讀取當前 workspace 的 `dag.StepNode` 與 `oplog.jsonl`，依時間窗對齊每個檔案快照錨點。
@@ -130,26 +130,26 @@ rewit diff -session run_a.jsonl run_b.jsonl \
 ## 5. 分階段實作路線與驗證清單
 
 ### Phase 1：多源匯入與單 Session 黑盒子診斷
-- [ ] 建立 `internal/blackbox/{model,ingest_transcript,ingest_geminy,merge,diagnose,format}.go`。
-- [ ] 支援 Antigravity `transcript.jsonl`、Claude Code JSONL、`geminy --events` JSONL，並整合 `telemetry.Load` 與 `dag.StepNode`。
-- [ ] 實作 4 類確定性異常偵測（`loop_thrashing`、`cache_cliff`、`token_spike`、`failed_chain`）。
-- [ ] 擴充 `cmd/rewit/cmd_ops.go` 的 `runTrace`（新增 `-transcript`、`-geminy`、`-diagnose`、`-export-agent-data`）。
-- [ ] 補齊 `internal/blackbox/blackbox_test.go` 單元測試（含殘缺 JSONL、時間窗對齊、4 種異常觸發邊界）。
+- [x] 建立 `internal/blackbox/{model,ingest_transcript,ingest_geminy,merge,diagnose,format}.go`。
+- [x] 支援 Antigravity `transcript.jsonl`（預設自動探索）、Grok/xAI JSONL、通用 JSONL、`geminy --events` JSONL，並整合 `telemetry.Load` 與 `dag.StepNode`。
+- [x] 實作 4 類確定性異常偵測（`loop_thrashing`、`cache_cliff`、`token_spike`、`failed_chain`）。
+- [x] 擴充 `cmd/rewit/cmd_ops.go` 的 `runTrace`（新增 `-transcript`、`-geminy`、`-diagnose`、`-export-agent-data`）。
+- [x] 補齊 `internal/blackbox/blackbox_test.go` 單元測試（含殘缺 JSONL、時間窗對齊、4 種異常觸發邊界）。
 
 ### Phase 2：跨 Session Replay Diff（啟用既有 `trajectory.go`）
-- [ ] 建立 `internal/blackbox/session_diff.go`，串接 `internal/diff/trajectory.go` 的 `EvaluateTrajectory` 並實作 First Trajectory Divergence。
-- [ ] 擴充 `cmd/rewit/cmd_diff.go` 的 `runDiff`（新增 `-session`、`-geminy-a`、`-geminy-b`）。
-- [ ] 補齊 CLI 整合測試（`cmd/rewit/main_test.go`）。
+- [x] 建立 `internal/blackbox/session_diff.go`，串接 `internal/diff/trajectory.go` 的 `EvaluateTrajectory` 並實作 First Trajectory Divergence。
+- [x] 擴充 `cmd/rewit/cmd_diff.go` 的 `runDiff`（新增 `-session`、`-geminy-a`、`-geminy-b`）。
+- [x] 補齊 CLI 整合測試（`cmd/rewit/main_test.go`）。
 
 ### Phase 3：MCP、文件與全套驗證
-- [ ] 擴充 `internal/mcp` 與 `cmd/rewit/hook_mcp.go`（`rewit_trace` 新參數與 `rewit_session_diff`）。
-- [ ] 同步更新 `docs/decisions.md`、usage help 與 `/Users/neix/.gemini/config/skills/rewit/SKILL.md`。
-- [ ] 執行 `just check`（`gofmt` + `go vet` + `staticcheck` + `go test -v ./...`）、`just test-race` 與 `just install`。
+- [x] 擴充 `internal/mcp`（`schema.go`、`handlers.go`、`server_test.go`）支援 `rewit_trace` 新參數與 `rewit_session_diff`。
+- [x] 同步更新 `docs/decisions.md`、usage help 與 `/Users/neix/.gemini/config/skills/rewit/SKILL.md`。
+- [x] 執行 `just check`（`gofmt` + `go vet` + `staticcheck` + `go test -v ./...`）、`just test-race` 與 `just install`。
 
 ---
 
-## 6. 動工前待拍板的 3 個細節
+## 6. 拍板定案紀錄（2026-12-29）
 
-1. **CLI 入口選擇**：擴充既有的 `rewit trace` 與 `rewit diff -session`（保持頂層子命令精簡），還是獨立新增 `rewit blackbox` 子命令？（建議：**擴充 `rewit trace` + `rewit diff -session`**，語意最自然、與 `-causal` 一致）
-2. **Transcript 格式覆蓋範圍**：Phase 1 先支援 Antigravity `transcript.jsonl` + Claude Code JSONL，還是連 Codex / 通用 JSONL 一次做齊？（建議：**一次做齊自動偵測，純 Go 解析邏輯總計不到 250 行**）
-3. **時間軸狀態模式**：黑盒子分析維持純只讀即時計算（不額外寫入 `.rewit/`），還是將解析結果快取至 `.rewit/blackbox/`？（建議：**Phase 1 維持純只讀無狀態，零磁碟汙染**）
+1. **CLI 入口選擇**：定案為 **擴充既有 `rewit trace` + `rewit diff -session`**（詳見 `docs/decisions.md` `DEC-005`）。
+2. **Transcript 格式覆蓋範圍**：定案為 **預設 Antigravity 自動探索，另支援 Grok/xAI 與通用 JSONL**（不納入 Claude Code / Codex）。
+3. **時間軸狀態模式**：定案為 **純只讀無狀態即時計算**（不寫入 `.rewit/`，零磁碟汙染）。

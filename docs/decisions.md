@@ -43,3 +43,24 @@ Add a one-line `// WHY: ...` comment above counter-intuitive code.
   changed-only `just preflight` (`SKIP_PREFLIGHT=1` bypass).
 - **Rejected**:
   - Manual-only `just check` or unversioned `.git/hooks/` scripts.
+
+## DEC-005: Read-Only Stateless Blackbox Timeline & `trace`/`diff -session` Surface
+
+- **Context**: Route A2 adds flight-blackbox diagnosis and session replay
+  diffing (`internal/blackbox/`) across Antigravity (default auto-discovery),
+  Grok/xAI JSONL, `geminy --events`, `agy-pcp`, and `rewit` steps.
+- **Decision**:
+  1. Extend `rewit trace` (`-transcript`, `-geminy`, `-diagnose`,
+     `-export-agent-data`) and `rewit diff -session` (`-geminy-a`, `-geminy-b`)
+     plus MCP `rewit_trace` / `rewit_session_diff` instead of adding a new
+     top-level subcommand.
+  2. Default to Antigravity `transcript.jsonl` auto-discovery (workspace
+     `ConversationID` -> `ANTIGRAVITY_CONVERSATION_ID` -> newest brain
+     transcript) and support Grok/xAI + generic JSONL fallback in one pure-Go
+     streaming ingestor.
+  3. Keep blackbox analysis strictly read-only and stateless (do not create
+     `.rewit/` or write caches under `.rewit/blackbox/`).
+- **Rejected**:
+  - Adding a separate `rewit blackbox` subcommand, supporting unused third-party
+    CLI schemas (Claude Code / Codex), or persisting derived timeline caches
+    inside `.rewit/blackbox/`.

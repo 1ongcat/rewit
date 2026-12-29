@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"rewit/internal/blackbox"
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/handoff"
@@ -24,12 +25,31 @@ func runDiff(args []string, stdout, stderr io.Writer) error {
 	ignoreFlag := fs.String("ignore", "", "comma-separated top-level entries to ignore")
 	structural := fs.Bool("structural", false, "include optional difft structural JSON on modified files")
 	causalDiff := fs.Bool("causal", false, "compare recorded runtime causality and report First Divergence")
+	sessionDiff := fs.Bool("session", false, "compare two agent session transcripts (Replay Diff + First Trajectory Divergence)")
+	geminyA := fs.String("geminy-a", "", "optional geminy --events JSONL for session A (used with -session)")
+	geminyB := fs.String("geminy-b", "", "optional geminy --events JSONL for session B (used with -session)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *sessionDiff {
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: rewit diff -session [-geminy-a path] [-geminy-b path] [-json] <session_a|conv_id> <session_b|conv_id|latest>")
+		}
+		sessA := blackbox.ResolveSessionRef(fs.Arg(0))
+		sessB := blackbox.ResolveSessionRef(fs.Arg(1))
+		sd, err := blackbox.CompareSessionFiles(sessA, sessB, strings.TrimSpace(*geminyA), strings.TrimSpace(*geminyB), blackbox.DefaultDiagnoseOptions())
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return json.NewEncoder(stdout).Encode(sd)
+		}
+		fmt.Fprint(stdout, blackbox.FormatSessionDiffText(sd))
+		return nil
+	}
 	if fs.NArg() < 2 {
-		return fmt.Errorf("usage: rewit diff [-C dir] [-structural] [-json] <left-step-or-branch> <right-step-or-branch>")
+		return fmt.Errorf("usage: rewit diff [-C dir] [-structural] [-causal] [-json] <left-step-or-branch> <right-step-or-branch> | rewit diff -session <session_a.jsonl> <session_b.jsonl>")
 	}
 
 	dagStore, err := dag.NewFileStore(*ws)

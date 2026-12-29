@@ -55,8 +55,8 @@ func TestServer_InitializeListAndToolsCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
 		t.Fatal(err)
 	}
-	if len(r2.Result.Tools) != 18 {
-		t.Fatalf("expected 18 MCP tools, got %d", len(r2.Result.Tools))
+	if len(r2.Result.Tools) != 19 {
+		t.Fatalf("expected 19 MCP tools, got %d", len(r2.Result.Tools))
 	}
 
 	// 3. rewit_step
@@ -474,5 +474,80 @@ func TestServer_Search(t *testing.T) {
 	}
 	if decResp.Result.IsError || !strings.Contains(decResp.Result.Content[0].Text, "Use pure Go without CGO") {
 		t.Fatalf("unexpected rewit_search decision output: %+v", decResp.Result)
+	}
+}
+
+func TestServer_BlackboxTraceAndSessionDiff(t *testing.T) {
+	ws := t.TempDir()
+	sessA := filepath.Join(ws, "a.jsonl")
+	sessB := filepath.Join(ws, "b.jsonl")
+
+	dataA := strings.Join([]string{
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-28T10:00:00Z","content":"check"}`,
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-28T10:00:01Z","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":100,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}}]}`,
+	}, "\n") + "\n"
+	dataB := strings.Join([]string{
+		`{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-28T11:00:00Z","content":"check"}`,
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-28T11:00:01Z","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":100,"tool_calls":[{"name":"edit_file","args":{"Path":"/repo/a.go"}}]}`,
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-28T11:00:02Z","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":100,"tool_calls":[{"name":"edit_file","args":{"Path":"/repo/a.go"}}]}`,
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-28T11:00:03Z","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":100,"tool_calls":[{"name":"edit_file","args":{"Path":"/repo/a.go"}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sessA, []byte(dataA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessB, []byte(dataB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req1, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "rewit_trace",
+			"arguments": map[string]any{
+				"transcript_path": sessB,
+				"diagnose":        true,
+			},
+		},
+	})
+	req2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "rewit_session_diff",
+			"arguments": map[string]any{
+				"session_a": sessA,
+				"session_b": sessB,
+			},
+		},
+	})
+	reqs := string(req1) + "\n" + string(req2) + "\n"
+
+	var out bytes.Buffer
+	srv := &Server{WorkspaceRoot: ws, Version: "main@test"}
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var traceResp, diffResp struct {
+		Result toolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &traceResp); err != nil {
+		t.Fatal(err)
+	}
+	if traceResp.Result.IsError || !strings.Contains(traceResp.Result.Content[0].Text, "loop_thrashing") {
+		t.Fatalf("unexpected rewit_trace blackbox output: %+v", traceResp.Result)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &diffResp); err != nil {
+		t.Fatal(err)
+	}
+	if diffResp.Result.IsError || !strings.Contains(diffResp.Result.Content[0].Text, `"kind": "tool_name"`) {
+		t.Fatalf("unexpected rewit_session_diff output: %+v", diffResp.Result)
 	}
 }

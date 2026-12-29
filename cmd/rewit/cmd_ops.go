@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"rewit/internal/blackbox"
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/matrix"
@@ -37,23 +39,33 @@ func runTrace(args []string, stdout, stderr io.Writer) error {
 	includeRecs := fs.Bool("records", false, "include raw telemetry records in JSON output")
 	format := fs.String("format", "text", "output format: text | json | agent-data | experiment")
 	jsonOut := fs.Bool("json", false, "output JSON")
+	transcriptPath := fs.String("transcript", "", "path to agent transcript JSONL (defaults to Antigravity auto-discovery; also supports Grok JSONL)")
+	geminyPath := fs.String("geminy", "", "path to geminy --events JSONL stream")
+	diagnose := fs.Bool("diagnose", false, "run deterministic 4-class anomaly diagnosis (loop_thrashing, cache_cliff, token_spike, failed_chain)")
+	exportAgentData := fs.String("export-agent-data", "", "export unified OTel GenAI AgentData JSON to file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	dagStore, err := dag.NewFileStore(*ws)
-	if err != nil {
-		return err
-	}
+	blackboxMode := strings.TrimSpace(*transcriptPath) != "" ||
+		strings.TrimSpace(*geminyPath) != "" ||
+		*diagnose ||
+		strings.TrimSpace(*exportAgentData) != ""
 
 	var nodes []dag.StepNode
-	if *stepID != "" {
-		n, err := dagStore.Get(*stepID)
+	loadWorkspaceSteps := func() error {
+		dagStore, err := dag.NewFileStore(*ws)
 		if err != nil {
 			return err
 		}
-		nodes = []dag.StepNode{n}
-	} else {
+		if *stepID != "" {
+			n, err := dagStore.Get(*stepID)
+			if err != nil {
+				return err
+			}
+			nodes = []dag.StepNode{n}
+			return nil
+		}
 		targetBranch := *branch
 		if *all {
 			targetBranch = ""
@@ -75,6 +87,20 @@ func runTrace(args []string, stdout, stderr io.Writer) error {
 				}
 			}
 		}
+		return nil
+	}
+
+	if blackboxMode {
+		// WHY: Keep blackbox mode strictly read-only — only open .rewit if it already exists.
+		if _, err := os.Stat(filepath.Join(*ws, ".rewit")); err == nil {
+			if err := loadWorkspaceSteps(); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := loadWorkspaceSteps(); err != nil {
+			return err
+		}
 	}
 
 	resolvedLog := strings.TrimSpace(*logPath)
@@ -84,6 +110,63 @@ func runTrace(args []string, stdout, stderr io.Writer) error {
 	records, err := telemetry.Load(resolvedLog)
 	if err != nil {
 		return err
+	}
+
+	if blackboxMode {
+		resolvedTranscript := strings.TrimSpace(*transcriptPath)
+		if resolvedTranscript == "" || resolvedTranscript == "auto" || resolvedTranscript == "latest" {
+			convHint := ""
+			for i := len(nodes) - 1; i >= 0; i-- {
+				if strings.TrimSpace(nodes[i].ConversationID) != "" {
+					convHint = strings.TrimSpace(nodes[i].ConversationID)
+					break
+				}
+			}
+			if found := blackbox.DiscoverAntigravityTranscript(convHint); found != "" {
+				resolvedTranscript = found
+			} else if resolvedTranscript == "auto" || resolvedTranscript == "latest" {
+				resolvedTranscript = ""
+			}
+		} else {
+			resolvedTranscript = blackbox.ResolveSessionRef(resolvedTranscript)
+		}
+
+		tl, err := blackbox.BuildTimeline(blackbox.MergeOptions{
+			TranscriptPath:   resolvedTranscript,
+			GeminyPath:       strings.TrimSpace(*geminyPath),
+			TelemetryRecords: records,
+			Steps:            nodes,
+		})
+		if err != nil {
+			return err
+		}
+		if *diagnose {
+			tl.Anomalies = blackbox.Diagnose(tl, blackbox.DefaultDiagnoseOptions())
+		}
+		if outPath := strings.TrimSpace(*exportAgentData); outPath != "" {
+			ad := tl.ToAgentData(filepath.Base(tl.SessionPath))
+			data, err := json.MarshalIndent(ad, "", "  ")
+			if err != nil {
+				return fmt.Errorf("rewit trace: encode agent-data: %w", err)
+			}
+			if err := os.WriteFile(outPath, append(data, '\n'), 0o644); err != nil {
+				return fmt.Errorf("rewit trace: write %s: %w", outPath, err)
+			}
+		}
+
+		outFmt := *format
+		if *jsonOut && outFmt == "text" {
+			outFmt = "json"
+		}
+		switch outFmt {
+		case "json":
+			return json.NewEncoder(stdout).Encode(tl)
+		case "agent-data":
+			return json.NewEncoder(stdout).Encode(tl.ToAgentData(filepath.Base(tl.SessionPath)))
+		default:
+			fmt.Fprint(stdout, blackbox.FormatTimelineText(tl))
+			return nil
+		}
 	}
 
 	rep := telemetry.CorrelateSteps(nodes, records, telemetry.CorrelateOptions{

@@ -28,7 +28,8 @@ rewit doctor -C <ws>   # verifies APFS clonefile(2), hooks, companion tools, and
 | Cross-commit gotcha/invariant | `rewit truth add -C <ws> -pin -tags ... -summary "..."` (`rewit_truth_add` with `pin: true`) | Survives `checkpoint`, `rewind`, and syncs to `.rewit/lessons.md` |
 | Delegating to a subagent | `rewit handoff -C <ws>` (`rewit_handoff`) | Compact AST/symbol delta + decisions + active claims (saves tokens) |
 | Preparing a commit / PR | `rewit summarize -C <ws> -format commit\|pr` (`rewit_summarize`) | Distills intra-commit steps + decisions into commit/PR text |
-| Auditing token/cache burn | `rewit trace -C <ws>` (`rewit_trace`) | Correlates steps with `agy-pcp` `telemetry.jsonl` (`prefix_drift`, cache hit %) |
+| Auditing token/cache burn or session anomalies | `rewit trace -C <ws> -diagnose` (`-transcript` auto-discovers Antigravity; also supports Grok JSONL/`-geminy`) (`rewit_trace`) | Correlates steps, Antigravity/Grok transcripts, `geminy --events`, and `agy-pcp` telemetry; detects `loop_thrashing`, `cache_cliff`, `token_spike`, `failed_chain` |
+| Comparing two agent runs (Replay Diff) | `rewit diff -session <run_a|conv_id> <run_b|conv_id|latest>` (`rewit_session_diff`) | Pure read-only trajectory metrics (`EvaluateTrajectory`), **First Trajectory Divergence**, and token/anomaly deltas |
 
 ## 3. Guardrails
 

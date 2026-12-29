@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"rewit/internal/blackbox"
 	"rewit/internal/dag"
 	"rewit/internal/diff"
 	"rewit/internal/handoff"
@@ -568,18 +571,25 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		return jsonResult(rep)
 
 	case "rewit_trace":
-		dagStore, err := dag.NewFileStore(ws)
-		if err != nil {
-			return errorResult(err)
-		}
+		transcriptPath := strings.TrimSpace(strArg(args, "transcript_path"))
+		geminyPath := strings.TrimSpace(strArg(args, "geminy_events_path"))
+		diagnose := boolArg(args, "diagnose")
+		blackboxMode := transcriptPath != "" || geminyPath != "" || diagnose
+
 		var nodes []dag.StepNode
-		if sid := strArg(args, "step_id"); sid != "" {
-			n, err := dagStore.Get(sid)
+		loadSteps := func() error {
+			dagStore, err := dag.NewFileStore(ws)
 			if err != nil {
-				return errorResult(err)
+				return err
 			}
-			nodes = []dag.StepNode{n}
-		} else {
+			if sid := strArg(args, "step_id"); sid != "" {
+				n, err := dagStore.Get(sid)
+				if err != nil {
+					return err
+				}
+				nodes = []dag.StepNode{n}
+				return nil
+			}
 			all := boolArg(args, "all")
 			targetBranch := strArg(args, "branch")
 			if all {
@@ -590,7 +600,7 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 			}
 			nodes, err = dagStore.Log(targetBranch)
 			if err != nil {
-				return errorResult(err)
+				return err
 			}
 			if !all {
 				if cpID := dagStore.LatestCheckpointID(); cpID != "" {
@@ -602,7 +612,21 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 					}
 				}
 			}
+			return nil
 		}
+
+		if blackboxMode {
+			if _, err := os.Stat(filepath.Join(ws, ".rewit")); err == nil {
+				if err := loadSteps(); err != nil {
+					return errorResult(err)
+				}
+			}
+		} else {
+			if err := loadSteps(); err != nil {
+				return errorResult(err)
+			}
+		}
+
 		resolvedLog := strArg(args, "log_path")
 		if resolvedLog == "" {
 			resolvedLog = telemetry.DefaultLogPath()
@@ -611,6 +635,40 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		if err != nil {
 			return errorResult(err)
 		}
+
+		if blackboxMode {
+			resolvedTranscript := transcriptPath
+			if resolvedTranscript == "" || resolvedTranscript == "auto" || resolvedTranscript == "latest" {
+				convHint := ""
+				for i := len(nodes) - 1; i >= 0; i-- {
+					if strings.TrimSpace(nodes[i].ConversationID) != "" {
+						convHint = strings.TrimSpace(nodes[i].ConversationID)
+						break
+					}
+				}
+				if found := blackbox.DiscoverAntigravityTranscript(convHint); found != "" {
+					resolvedTranscript = found
+				} else if resolvedTranscript == "auto" || resolvedTranscript == "latest" {
+					resolvedTranscript = ""
+				}
+			} else {
+				resolvedTranscript = blackbox.ResolveSessionRef(resolvedTranscript)
+			}
+			tl, err := blackbox.BuildTimeline(blackbox.MergeOptions{
+				TranscriptPath:   resolvedTranscript,
+				GeminyPath:       geminyPath,
+				TelemetryRecords: records,
+				Steps:            nodes,
+			})
+			if err != nil {
+				return errorResult(err)
+			}
+			if diagnose {
+				tl.Anomalies = blackbox.Diagnose(tl, blackbox.DefaultDiagnoseOptions())
+			}
+			return jsonResult(tl)
+		}
+
 		matchBranch := true
 		if _, has := args["match_git_branch"]; has {
 			matchBranch = boolArg(args, "match_git_branch")
@@ -621,6 +679,24 @@ func (s *Server) callTool(ctx context.Context, p toolCallParams) toolResult {
 		})
 		rep.LogPath = resolvedLog
 		return jsonResult(rep)
+
+	case "rewit_session_diff":
+		sessionA := blackbox.ResolveSessionRef(strArg(args, "session_a"))
+		sessionB := blackbox.ResolveSessionRef(strArg(args, "session_b"))
+		if sessionA == "" || sessionB == "" {
+			return errorResult(fmt.Errorf("session_a and session_b are required"))
+		}
+		sd, err := blackbox.CompareSessionFiles(
+			sessionA,
+			sessionB,
+			strings.TrimSpace(strArg(args, "geminy_a")),
+			strings.TrimSpace(strArg(args, "geminy_b")),
+			blackbox.DefaultDiagnoseOptions(),
+		)
+		if err != nil {
+			return errorResult(err)
+		}
+		return jsonResult(sd)
 
 	case "rewit_search":
 		query := strings.TrimSpace(strArg(args, "query"))
