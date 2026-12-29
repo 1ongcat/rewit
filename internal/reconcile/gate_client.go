@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"rewit/internal/busv2"
 )
 
 const (
@@ -26,10 +28,14 @@ const (
 )
 
 // DefaultGateSocketPath resolves the default aapl_gate.sock path from
-// AAPL_GATE_SOCKET or os.TempDir()/aapl_gate.sock.
+// AAPL_GATE_SOCKET, then Bus v2 local service discovery ("aapl_gate"),
+// falling back to os.TempDir()/aapl_gate.sock.
 func DefaultGateSocketPath() string {
 	if p := strings.TrimSpace(os.Getenv(GateSocketEnv)); p != "" {
 		return p
+	}
+	if discovered := busv2.DiscoverUDSSocket("aapl_gate"); discovered != "" {
+		return discovered
 	}
 	return filepath.Join(os.TempDir(), GateSocketFilename)
 }
@@ -54,10 +60,12 @@ type GateSequencedEvent struct {
 
 // GateWaitResponse mirrors the Wake variant of aapl_daemon::gate_server::GateResponse.
 type GateWaitResponse struct {
-	Kind     string               `json:"kind"`
-	Events   []GateSequencedEvent `json:"events"`
-	NextSeq  uint64               `json:"next_seq"`
-	TimedOut bool                 `json:"timed_out"`
+	Kind                 string               `json:"kind"`
+	Events               []GateSequencedEvent `json:"events"`
+	NextSeq              uint64               `json:"next_seq"`
+	TimedOut             bool                 `json:"timed_out"`
+	LaggedMissed         uint64               `json:"lagged_missed,omitempty"`
+	EarliestAvailableSeq *uint64              `json:"earliest_available_seq,omitempty"`
 }
 
 type gateServeFrame struct {
@@ -168,7 +176,7 @@ func RunGateEdgeLoop(ctx context.Context, sockPath string, edgeCh chan<- struct{
 		if resp.NextSeq > seq {
 			seq = resp.NextSeq
 		}
-		if !resp.TimedOut && len(resp.Events) > 0 {
+		if !resp.TimedOut && (len(resp.Events) > 0 || resp.LaggedMissed > 0) {
 			select {
 			case edgeCh <- struct{}{}:
 			default:

@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"rewit/internal/busv2"
 	"rewit/internal/snapshot"
 	"rewit/internal/xnu"
 )
@@ -44,6 +45,18 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 	debounce := opts.Debounce
 	if debounce <= 0 {
 		debounce = DefaultDebounce
+	}
+
+	if guard, err := busv2.RegisterNode(busv2.ServiceRecord{
+		ServiceName:  "rewit",
+		Capabilities: []string{"causal_reconcile", "cow_snapshot", "first_divergence"},
+		Topics:       []string{"rewit.converge.*", "rewit.divergence.*"},
+		Endpoint: busv2.ServiceEndpoint{
+			Kind:   "in_memory",
+			NodeID: absWS,
+		},
+	}); err == nil {
+		defer guard.Close()
 	}
 
 	edgeCh := make(chan struct{}, 1)
