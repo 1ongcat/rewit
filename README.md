@@ -1,5 +1,7 @@
 # rewit
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 > **Causal Epistemic Runtime for Agents** — 專注於**兩個 Git Commit 之間**的 Agent 微歷史與執行現場 Rewind（APFS COW Zero-Copy + Causal DAG）。
 
 Git 負責管理「跨 commit」的正式版本，`rewit` 則負責「單次 commit 週期內（`post-commit` baseline → 下一次 `git commit`）」的因果時間線、平行實驗分支（`step` / `rewind` / `fork` / `diff`）與局部樹狀圖（`rewit tree` 預設從最新 `checkpoint` 開始繪製）。當改動收斂並完成 `git commit` 後，可透過 `hooks/post-commit.sh` 自動執行 `rewit checkpoint` 重設基準線並清理 commit 前的過渡快照。
@@ -31,3 +33,7 @@ just install   # 編譯純 Go binary (~/.local/bin/rewit) 與零依賴 sidecar (
 ```
 
 完整 CLI / MCP / Hooks 設定與範例請參閱 [rewit_help.md](rewit_help.md)。
+
+## 授權條款
+
+本專案採用 [MIT + No Capture License (`MITNC-1.1`)](LICENSE)（Source-Available，`LicenseRef-MITNC-1.1`），並依 EU 2019/790 Art. 4(3) 保留對 Excluded Parties 之文字與資料探勘（TDM）權利。
