@@ -193,11 +193,34 @@ func (s *Store) ApplyFile(id, relPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := unix.Clonefile(srcFile, dstFile, unix.CLONE_NOFOLLOW); err != nil {
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
+	}
+	wsFD, err := xnu.OpenDirConfined(s.WorkspaceRoot)
+	if err != nil {
+		return fmt.Errorf("snapshot: open workspace root: %w", err)
+	}
+	defer func() { _ = unix.Close(wsFD) }()
+
+	dstParentFD, ownedDst, err := xnu.MkdirAllAtBeneath(wsFD, filepath.Dir(cleanRel), 0o755)
+	if err != nil {
+		return fmt.Errorf("snapshot: mkdir beneath %s: %w", filepath.Dir(cleanRel), err)
+	}
+	if ownedDst {
+		defer func() { _ = unix.Close(dstParentFD) }()
+	}
+
+	srcParentFD, err := xnu.OpenDirConfined(filepath.Dir(srcFile))
+	if err != nil {
+		return fmt.Errorf("snapshot: open source parent %s: %w", filepath.Dir(srcFile), err)
+	}
+	defer func() { _ = unix.Close(srcParentFD) }()
+
+	if err := xnu.ClonefileAt(srcParentFD, filepath.Base(srcFile), dstParentFD, filepath.Base(cleanRel), 0); err != nil {
 		if errors.Is(err, unix.EXDEV) {
 			return ErrCrossVolume
 		}
-		return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcFile, dstFile, err)
+		return fmt.Errorf("snapshot: clonefileat %s -> %s: %w", srcFile, dstFile, err)
 	}
 	return nil
 }
@@ -442,17 +465,28 @@ func CloneWorkspace(srcDir, dstDir string, opts Options) error {
 		return fmt.Errorf("snapshot: lstat destination: %w", err)
 	}
 
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		return fmt.Errorf("snapshot: read source dir: %w", err)
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
 	}
+
+	srcFD, err := xnu.OpenDirConfined(srcDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: open source dir: %w", err)
+	}
+	defer func() { _ = unix.Close(srcFD) }()
 
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return fmt.Errorf("snapshot: create destination dir: %w", err)
 	}
+	dstFD, err := xnu.OpenDirConfined(dstDir)
+	if err != nil {
+		_ = os.RemoveAll(dstDir)
+		return fmt.Errorf("snapshot: open destination dir: %w", err)
+	}
+	defer func() { _ = unix.Close(dstFD) }()
 
 	matcher := NewIgnoreMatcher(srcDir, opts)
-	if err := cloneEntries(srcDir, dstDir, "", entries, matcher); err != nil {
+	if err := cloneEntriesAt(srcFD, dstFD, srcDir, dstDir, "", matcher); err != nil {
 		_ = os.RemoveAll(dstDir)
 		return err
 	}
@@ -466,18 +500,28 @@ func RestoreWorkspace(snapDir, workspaceDir string, opts Options) error {
 	if snapDir == "" || workspaceDir == "" {
 		return errors.New("snapshot: snapDir and workspaceDir must be non-empty")
 	}
-
-	snapEntries, err := os.ReadDir(snapDir)
-	if err != nil {
-		return fmt.Errorf("snapshot: read snapshot dir: %w", err)
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
 	}
+
+	srcFD, err := xnu.OpenDirConfined(snapDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: open snapshot dir: %w", err)
+	}
+	defer func() { _ = unix.Close(srcFD) }()
 
 	matcher := NewIgnoreMatcher(workspaceDir, opts)
 	if err := cleanWorkspaceForRestore(workspaceDir, matcher); err != nil {
 		return err
 	}
 
-	return cloneEntries(snapDir, workspaceDir, "", snapEntries, matcher)
+	dstFD, err := xnu.OpenDirConfined(workspaceDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: open workspace dir: %w", err)
+	}
+	defer func() { _ = unix.Close(dstFD) }()
+
+	return cloneEntriesAt(srcFD, dstFD, snapDir, workspaceDir, "", matcher)
 }
 
 func cleanWorkspaceForRestore(workspaceDir string, matcher *IgnoreMatcher) error {
@@ -522,36 +566,62 @@ func cleanDirForRestore(dir, relPrefix string, matcher *IgnoreMatcher) (bool, er
 	return kept, nil
 }
 
-func cloneEntries(srcDir, dstDir, relPrefix string, entries []os.DirEntry, matcher *IgnoreMatcher) error {
+func cloneEntriesAt(srcFD, dstFD int, srcDir, dstDir, relPrefix string, matcher *IgnoreMatcher) error {
+	entries, err := xnu.ReadDirIdentitiesFD(srcFD)
+	if err != nil {
+		return fmt.Errorf("snapshot: read source dir %s: %w", srcDir, err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+
 	for _, entry := range entries {
-		name := entry.Name()
+		if entry.Identity.ShouldSkipScan() {
+			continue
+		}
+		name := entry.Name
 		rel := name
 		if relPrefix != "" {
 			rel = relPrefix + "/" + name
 		}
-		isDir := entry.IsDir()
+		isDir := entry.Identity.IsDir && !entry.Identity.IsSymlink
 		if matcher.MatchPath(rel, isDir) {
 			continue
 		}
 		srcPath := filepath.Join(srcDir, name)
 		dstPath := filepath.Join(dstDir, name)
+		if entry.Identity.IsSymlink {
+			// WHY: clonefileat(CLONE_NOFOLLOW_ANY) returns ELOOP when the leaf
+			// itself is a symlink; recreate workspace symlinks directly via symlinkat
+			// while keeping CLONE_NOFOLLOW_ANY|CLONE_RESOLVE_BENEATH for files/dirs.
+			target, err := os.Readlink(srcPath)
+			if err != nil {
+				return fmt.Errorf("snapshot: readlink %s: %w", srcPath, err)
+			}
+			if err := unix.Symlinkat(target, dstFD, name); err != nil {
+				return fmt.Errorf("snapshot: symlinkat %s: %w", dstPath, err)
+			}
+			continue
+		}
 		if isDir {
-			if st, err := os.Lstat(dstPath); err == nil && st.IsDir() {
-				subEntries, err := os.ReadDir(srcPath)
+			if subDstFD, err := xnu.OpenAtBeneath(dstFD, name, unix.O_RDONLY|unix.O_DIRECTORY, 0); err == nil {
+				subSrcFD, err := xnu.OpenAtBeneath(srcFD, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 				if err != nil {
-					return fmt.Errorf("snapshot: read source dir %s: %w", srcPath, err)
+					_ = unix.Close(subDstFD)
+					return fmt.Errorf("snapshot: open source dir %s: %w", srcPath, err)
 				}
-				if err := cloneEntries(srcPath, dstPath, rel, subEntries, matcher); err != nil {
+				err = cloneEntriesAt(subSrcFD, subDstFD, srcPath, dstPath, rel, matcher)
+				_ = unix.Close(subSrcFD)
+				_ = unix.Close(subDstFD)
+				if err != nil {
 					return err
 				}
 				continue
 			}
 		}
-		if err := unix.Clonefile(srcPath, dstPath, unix.CLONE_NOFOLLOW); err != nil {
+		if err := xnu.ClonefileAt(srcFD, name, dstFD, name, 0); err != nil {
 			if errors.Is(err, unix.EXDEV) {
 				return fmt.Errorf("%w (%s -> %s): %w", ErrCrossVolume, srcPath, dstPath, err)
 			}
-			return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcPath, dstPath, err)
+			return fmt.Errorf("snapshot: clonefileat %s -> %s: %w", srcPath, dstPath, err)
 		}
 	}
 	return nil

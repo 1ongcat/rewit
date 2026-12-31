@@ -162,6 +162,10 @@ func (s *Store) writeManifest(id string, m Manifest) error {
 }
 
 func (s *Store) createDeltaSnapshot(id string, opts Options) error {
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
+	}
+
 	dst, err := s.SnapshotPath(id)
 	if err != nil {
 		return err
@@ -210,7 +214,15 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	}
 	seen := make(map[string]bool)
 
-	walkErr := walkDirBulk(srcRoot, matcher, func(path, relNative string, entry xnu.BulkEntry) error {
+	stagingFilesDir := filepath.Join(staging, deltaFilesSubdir)
+	stagingFilesFD, err := xnu.OpenDirConfined(stagingFilesDir)
+	if err != nil {
+		_ = os.RemoveAll(staging)
+		return fmt.Errorf("snapshot: open delta staging dir: %w", err)
+	}
+	defer func() { _ = unix.Close(stagingFilesFD) }()
+
+	walkErr := walkDirBulk(srcRoot, matcher, func(dirFD int, path, relNative string, entry xnu.BulkEntry) error {
 		rel := filepath.ToSlash(relNative)
 		seen[rel] = true
 		iden := entry.Identity
@@ -263,7 +275,7 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 					manifest.Files[rel] = prev
 					return nil
 				}
-				sum, err := hashFileSHA256(path, size >= noCacheHashThreshold)
+				sum, err := hashFileSHA256At(dirFD, entry.Name, size >= noCacheHashThreshold)
 				if err != nil {
 					return err
 				}
@@ -274,15 +286,15 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 					manifest.Files[rel] = prev
 					return nil
 				}
-				return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
+				return cloneIntoDeltaAt(dirFD, entry.Name, stagingFilesFD, path, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
 			}
 		}
 
-		sum, err := hashFileSHA256(path, size >= noCacheHashThreshold)
+		sum, err := hashFileSHA256At(dirFD, entry.Name, size >= noCacheHashThreshold)
 		if err != nil {
 			return err
 		}
-		return cloneIntoDelta(path, staging, relNative, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
+		return cloneIntoDeltaAt(dirFD, entry.Name, stagingFilesFD, path, rel, id, size, modNS, mode, iden.ObjID, iden.GenCount, sum, &manifest)
 	})
 	if walkErr != nil {
 		_ = os.RemoveAll(staging)
@@ -319,16 +331,19 @@ func (s *Store) createDeltaSnapshot(id string, opts Options) error {
 	return nil
 }
 
-func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS int64, mode os.FileMode, objID uint64, genCount uint32, sum string, manifest *Manifest) error {
-	dstFile := filepath.Join(snapRoot, deltaFilesSubdir, relNative)
-	if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
+func cloneIntoDeltaAt(srcDirFD int, srcName string, stagingFilesFD int, srcPath, rel, id string, size, modNS int64, mode os.FileMode, objID uint64, genCount uint32, sum string, manifest *Manifest) error {
+	dstParentFD, owned, err := xnu.MkdirAllAtBeneath(stagingFilesFD, filepath.Dir(rel), 0o755)
+	if err != nil {
 		return err
 	}
-	if err := unix.Clonefile(srcPath, dstFile, unix.CLONE_NOFOLLOW); err != nil {
+	if owned {
+		defer func() { _ = unix.Close(dstParentFD) }()
+	}
+	if err := xnu.ClonefileAt(srcDirFD, srcName, dstParentFD, filepath.Base(rel), 0); err != nil {
 		if errors.Is(err, unix.EXDEV) {
 			return ErrCrossVolume
 		}
-		return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcPath, dstFile, err)
+		return fmt.Errorf("snapshot: clonefileat %s -> %s: %w", srcPath, rel, err)
 	}
 	manifest.Files[rel] = FileEntry{
 		SourceID:  id,
@@ -344,6 +359,10 @@ func cloneIntoDelta(srcPath, snapRoot, relNative, rel, id string, size, modNS in
 }
 
 func (s *Store) materializeManifest(m Manifest, dstDir string, matcher *IgnoreMatcher) error {
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
+	}
+
 	keys := make([]string, 0, len(m.Files))
 	for rel := range m.Files {
 		if matcher != nil && matcher.MatchPath(rel, false) {
@@ -353,27 +372,53 @@ func (s *Store) materializeManifest(m Manifest, dstDir string, matcher *IgnoreMa
 	}
 	sort.Strings(keys)
 
+	dstRootFD, err := xnu.OpenDirConfined(dstDir)
+	if err != nil {
+		return fmt.Errorf("snapshot: open dst dir %s: %w", dstDir, err)
+	}
+	defer func() { _ = unix.Close(dstRootFD) }()
+
 	for _, rel := range keys {
 		entry := m.Files[rel]
-		dstFile := filepath.Join(dstDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
-			return fmt.Errorf("snapshot: mkdir %s: %w", filepath.Dir(dstFile), err)
+		dstParentFD, ownedDst, err := xnu.MkdirAllAtBeneath(dstRootFD, filepath.Dir(rel), 0o755)
+		if err != nil {
+			return fmt.Errorf("snapshot: mkdir beneath %s: %w", filepath.Dir(rel), err)
 		}
+		baseName := filepath.Base(rel)
 		if entry.Symlink != "" {
-			if err := os.Symlink(entry.Symlink, dstFile); err != nil {
+			err := unix.Symlinkat(entry.Symlink, dstParentFD, baseName)
+			if ownedDst {
+				_ = unix.Close(dstParentFD)
+			}
+			if err != nil {
 				return fmt.Errorf("snapshot: restore symlink %s: %w", rel, err)
 			}
 			continue
 		}
 		srcFile, err := s.ResolveFilePath(entry.SourceID, rel)
 		if err != nil {
+			if ownedDst {
+				_ = unix.Close(dstParentFD)
+			}
 			return err
 		}
-		if err := unix.Clonefile(srcFile, dstFile, unix.CLONE_NOFOLLOW); err != nil {
-			if errors.Is(err, unix.EXDEV) {
+		srcParentFD, err := xnu.OpenDirConfined(filepath.Dir(srcFile))
+		if err != nil {
+			if ownedDst {
+				_ = unix.Close(dstParentFD)
+			}
+			return fmt.Errorf("snapshot: open source parent %s: %w", filepath.Dir(srcFile), err)
+		}
+		cloneErr := xnu.ClonefileAt(srcParentFD, filepath.Base(srcFile), dstParentFD, baseName, 0)
+		_ = unix.Close(srcParentFD)
+		if ownedDst {
+			_ = unix.Close(dstParentFD)
+		}
+		if cloneErr != nil {
+			if errors.Is(cloneErr, unix.EXDEV) {
 				return ErrCrossVolume
 			}
-			return fmt.Errorf("snapshot: clonefile %s -> %s: %w", srcFile, dstFile, err)
+			return fmt.Errorf("snapshot: clonefileat %s -> %s: %w", srcFile, rel, cloneErr)
 		}
 	}
 	return nil
@@ -453,19 +498,28 @@ func (s *Store) promoteReferencesBeforeDelete(targetID string) error {
 	return nil
 }
 
-// walkDirBulk traverses root using XNU getattrlistbulk(2) via xnu.ReadDirIdentities,
-// eliminating per-file lstat(2) syscalls while honoring IgnoreMatcher pruning.
-func walkDirBulk(root string, matcher *IgnoreMatcher, fn func(absPath, relNative string, entry xnu.BulkEntry) error) error {
-	return walkDirBulkRec(root, "", matcher, fn)
+// walkDirBulk traverses root using XNU getattrlistbulk(2) via dirfd-confined
+// xnu.ReadDirIdentitiesFD + xnu.OpenAtBeneath, eliminating per-file lstat(2)
+// syscalls, preventing symlink escape, and skipping dataless/firmlink/synthetic entries.
+func walkDirBulk(root string, matcher *IgnoreMatcher, fn func(dirFD int, absPath, relNative string, entry xnu.BulkEntry) error) error {
+	rootFD, err := xnu.OpenDirConfined(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+	return walkDirBulkRec(rootFD, root, "", matcher, fn)
 }
 
-func walkDirBulkRec(absDir, relPrefix string, matcher *IgnoreMatcher, fn func(absPath, relNative string, entry xnu.BulkEntry) error) error {
-	entries, err := xnu.ReadDirIdentities(absDir)
+func walkDirBulkRec(dirFD int, absDir, relPrefix string, matcher *IgnoreMatcher, fn func(dirFD int, absPath, relNative string, entry xnu.BulkEntry) error) error {
+	entries, err := xnu.ReadDirIdentitiesFD(dirFD)
 	if err != nil {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	for _, entry := range entries {
+		if entry.Identity.ShouldSkipScan() {
+			continue
+		}
 		relNative := entry.Name
 		if relPrefix != "" {
 			relNative = filepath.Join(relPrefix, entry.Name)
@@ -476,12 +530,18 @@ func walkDirBulkRec(absDir, relPrefix string, matcher *IgnoreMatcher, fn func(ab
 		}
 		absPath := filepath.Join(absDir, entry.Name)
 		if isDir {
-			if err := walkDirBulkRec(absPath, relNative, matcher, fn); err != nil {
+			subFD, err := xnu.OpenAtBeneath(dirFD, entry.Name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				return err
+			}
+			err = walkDirBulkRec(subFD, absPath, relNative, matcher, fn)
+			_ = unix.Close(subFD)
+			if err != nil {
 				return err
 			}
 			continue
 		}
-		if err := fn(absPath, relNative, entry); err != nil {
+		if err := fn(dirFD, absPath, relNative, entry); err != nil {
 			return err
 		}
 	}
@@ -489,9 +549,12 @@ func walkDirBulkRec(absDir, relPrefix string, matcher *IgnoreMatcher, fn func(ab
 }
 
 func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, error) {
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
+	}
 	files := make(map[string]FileEntry)
 	matcher := NewIgnoreMatcher(root, opts)
-	err := walkDirBulk(root, matcher, func(path, relNative string, entry xnu.BulkEntry) error {
+	err := walkDirBulk(root, matcher, func(dirFD int, path, relNative string, entry xnu.BulkEntry) error {
 		rel := filepath.ToSlash(relNative)
 		iden := entry.Identity
 		if iden.IsSymlink {
@@ -508,7 +571,7 @@ func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, 
 			}
 			return nil
 		}
-		sum, err := hashFileSHA256(path, iden.Size >= noCacheHashThreshold)
+		sum, err := hashFileSHA256At(dirFD, entry.Name, iden.Size >= noCacheHashThreshold)
 		if err != nil {
 			return err
 		}
@@ -529,8 +592,8 @@ func indexDirectory(root, sourceID string, opts Options) (map[string]FileEntry, 
 	return files, nil
 }
 
-func hashFileSHA256(path string, noCache bool) (string, error) {
-	f, err := os.Open(path)
+func hashFileSHA256At(dirFD int, name string, noCache bool) (string, error) {
+	f, err := xnu.OpenFileBeneath(dirFD, name, unix.O_RDONLY, 0)
 	if err != nil {
 		return "", err
 	}

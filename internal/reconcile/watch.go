@@ -254,10 +254,22 @@ func newKqueueWatcher(paths []string) (*kqueueWatcher, error) {
 			Filter: unix.EVFILT_USER,
 			Flags:  unix.EV_ADD | unix.EV_CLEAR,
 		},
+		{
+			Ident:  0,
+			Filter: unix.EVFILT_FS,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+			Fflags: xnu.VQMount | xnu.VQUnmount,
+		},
+		{
+			Ident:  0,
+			Filter: xnu.EvfiltMemoryStatus,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+			Fflags: xnu.NoteMemoryStatusPressureWarn | xnu.NoteMemoryStatusPressureCritical | xnu.NoteMemoryStatusLowSwap,
+		},
 	}
 	if _, err := unix.Kevent(kq, userEvs, nil, nil); err != nil {
 		kw.Close()
-		return nil, fmt.Errorf("reconcile: register EVFILT_USER: %w", err)
+		return nil, fmt.Errorf("reconcile: register kqueue filters: %w", err)
 	}
 
 	kw.Refresh(paths)
@@ -362,7 +374,7 @@ func (kw *kqueueWatcher) Run(ctx context.Context, edgeCh chan<- struct{}) {
 			if ev.Filter == unix.EVFILT_USER && ev.Ident == kqueueWakeIdent {
 				return
 			}
-			if ev.Filter == unix.EVFILT_VNODE || (ev.Filter == unix.EVFILT_USER && ev.Ident == kqueueFlushIdent) {
+			if ev.Filter == unix.EVFILT_VNODE || ev.Filter == unix.EVFILT_FS || ev.Filter == xnu.EvfiltMemoryStatus || (ev.Filter == unix.EVFILT_USER && ev.Ident == kqueueFlushIdent) {
 				gotEdge = true
 			}
 		}

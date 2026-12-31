@@ -358,3 +358,200 @@ func TestQueryVolumeCapsAndAPFSCOWSpace(t *testing.T) {
 		t.Fatalf("expected UniquePhysicalBytes < LogicalBytes due to COW sharing, got %+v", stats)
 	}
 }
+
+func TestScanIOPolicyAndFileFlags(t *testing.T) {
+	restore1, err := ApplyScanIOPolicy()
+	if err != nil {
+		t.Fatalf("ApplyScanIOPolicy #1: %v", err)
+	}
+	restore2, err := ApplyScanIOPolicy()
+	if err != nil {
+		restore1()
+		t.Fatalf("ApplyScanIOPolicy #2: %v", err)
+	}
+	restore2()
+	restore1()
+
+	dir := t.TempDir()
+	f := filepath.Join(dir, "normal.txt")
+	if err := os.WriteFile(f, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	iden, err := StatIdentity(f)
+	if err != nil {
+		t.Fatalf("StatIdentity: %v", err)
+	}
+	if iden.ShouldSkipScan() {
+		t.Fatalf("regular file should not be skipped: flags=0x%x", iden.Flags)
+	}
+	if !(FileIdentity{Flags: FlagDataless}).ShouldSkipScan() {
+		t.Fatal("expected SF_DATALESS to trigger ShouldSkipScan")
+	}
+	if !(FileIdentity{Flags: FlagFirmlink}).ShouldSkipScan() {
+		t.Fatal("expected SF_FIRMLINK to trigger ShouldSkipScan")
+	}
+	if !(FileIdentity{Flags: FlagSynthetic}).ShouldSkipScan() {
+		t.Fatal("expected SF_SYNTHETIC to trigger ShouldSkipScan")
+	}
+}
+
+func TestDirFDZeroTOCTOUAndSymlinkEscapeBlocked(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("top-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(root, "hello.txt")
+	if err := os.WriteFile(srcFile, []byte("hello-beneath"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootFD, err := OpenDirConfined(root)
+	if err != nil {
+		t.Fatalf("OpenDirConfined: %v", err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	// Opening through a symlink escaping root must fail with kernel enforcement.
+	if fd, err := OpenAtBeneath(rootFD, "escape/secret.txt", unix.O_RDONLY, 0); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("expected OpenAtBeneath to reject symlink escape")
+	}
+
+	// ClonefileAt within confined dirfd succeeds.
+	if err := ClonefileAt(rootFD, "hello.txt", rootFD, "hello_clone.txt", 0); err != nil {
+		t.Fatalf("ClonefileAt: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "hello_clone.txt"))
+	if err != nil || string(got) != "hello-beneath" {
+		t.Fatalf("cloned content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// ClonefileAt through symlink escape must be rejected by kernel.
+	if err := ClonefileAt(rootFD, "hello.txt", rootFD, "escape/pwned.txt", 0); err == nil {
+		t.Fatal("expected ClonefileAt to reject symlink escape destination")
+	}
+
+	// RenameAtX swap between two files in rootFD.
+	if err := os.WriteFile(filepath.Join(root, "swap_a.txt"), []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "swap_b.txt"), []byte("B"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameAtX(rootFD, "swap_a.txt", rootFD, "swap_b.txt", unix.RENAME_SWAP); err != nil {
+		t.Fatalf("RenameAtX(RENAME_SWAP): %v", err)
+	}
+	aData, _ := os.ReadFile(filepath.Join(root, "swap_a.txt"))
+	if string(aData) != "B" {
+		t.Fatalf("expected swap_a.txt == B, got %q", string(aData))
+	}
+}
+
+func TestLZRAVENAndLZ4RawCompressionRoundTrip(t *testing.T) {
+	src := []byte(strings.Repeat(`{"tool":"run_command","exit":0,"stdout":"apple silicon native compression"}`+"\n", 150))
+
+	for _, tc := range []struct {
+		name string
+		algo uint32
+	}{
+		{"LZ4_RAW", CompressionLZ4Raw},
+		{"LZRAVEN", CompressionLZRAVEN},
+		{"LZFSE", CompressionLZFSE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			framed, err := CompressFramed(src, tc.algo)
+			if err != nil {
+				t.Fatalf("CompressFramed(%s): %v", tc.name, err)
+			}
+			if len(framed) >= len(src) {
+				t.Fatalf("%s did not compress: src=%d framed=%d", tc.name, len(src), len(framed))
+			}
+			decoded, err := DecompressFramed(framed)
+			if err != nil {
+				t.Fatalf("DecompressFramed(%s): %v", tc.name, err)
+			}
+			if !bytes.Equal(decoded, src) {
+				t.Fatalf("%s round-trip mismatch", tc.name)
+			}
+			// Legacy DecompressLZFSEFramed must also decode RWZ2 transparently.
+			decodedCompat, err := DecompressLZFSEFramed(framed)
+			if err != nil || !bytes.Equal(decodedCompat, src) {
+				t.Fatalf("%s compat decode failed: err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSystemEventWatcherLifecycle(t *testing.T) {
+	w, err := NewSystemEventWatcher()
+	if err != nil {
+		t.Fatalf("NewSystemEventWatcher: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("SystemEventWatcher.Close: %v", err)
+	}
+	// Closing twice must be idempotent.
+	if err := w.Close(); err != nil {
+		t.Fatalf("SystemEventWatcher.Close (2nd): %v", err)
+	}
+}
+
+func TestPunchHoleAndFootprintIntervalAndSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "sparse.bin")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	blk, err := FileBlockSize(f)
+	if err != nil || blk <= 0 {
+		t.Fatalf("FileBlockSize: blk=%d err=%v", blk, err)
+	}
+	// Allocate 16 blocks (at least 64 KiB) so APFS can punch a clean aligned hole.
+	holeLen := blk * 4
+	totalLen := blk * 16
+	if _, err := f.Write(bytes.Repeat([]byte{0xAB}, int(totalLen))); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := PunchHole(f, holeLen, holeLen); err != nil {
+		t.Fatalf("PunchHole: %v", err)
+	}
+	// Verify punched region reads back as zeroes.
+	checkBuf := make([]byte, 64)
+	if _, err := f.ReadAt(checkBuf, holeLen); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range checkBuf {
+		if b != 0 {
+			t.Fatalf("expected zero byte at punched offset+%d, got 0x%x", i, b)
+		}
+	}
+
+	// ResetFootprintInterval + GetProcRusage (rusage_info_v6).
+	if err := ResetFootprintInterval(0); err != nil {
+		t.Fatalf("ResetFootprintInterval: %v", err)
+	}
+	ru, err := GetProcRusage(os.Getpid())
+	if err != nil {
+		t.Fatalf("GetProcRusage(v6): %v", err)
+	}
+	if ru.PhysFootprint == 0 || ru.LifetimeMaxPhysFootprint == 0 {
+		t.Fatalf("expected non-zero phys_footprint metrics, got %+v", ru)
+	}
+
+	// ListAPFSSnapshots read-only probe on volume containing dir.
+	if _, err := ListAPFSSnapshots(dir); err != nil {
+		t.Fatalf("ListAPFSSnapshots(%s): %v", dir, err)
+	}
+}

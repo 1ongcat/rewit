@@ -26,21 +26,30 @@ const (
 	FlagImmutable uint32 = unix.UF_IMMUTABLE
 	// FlagAppend maps to BSD/APFS UF_APPEND (uappnd).
 	FlagAppend uint32 = unix.UF_APPEND
+	// FlagFirmlink maps to Darwin SF_FIRMLINK (0x00800000, APFS firmlink).
+	FlagFirmlink uint32 = 0x00800000
+	// FlagDataless maps to Darwin SF_DATALESS (0x40000000, iCloud/dataless file).
+	FlagDataless uint32 = 0x40000000
+	// FlagSynthetic maps to Darwin SF_SYNTHETIC (0xc0000000, read-only synthetic flags).
+	FlagSynthetic uint32 = 0xc0000000
 
 	// XNU Darwin syscall numbers (<sys/syscall.h>) for pure-Go zero-CGO calls.
-	sysGetattrlist     = 220
-	sysIopolicysys     = 322
-	sysProcInfo        = 336
-	sysGetattrlistbulk = 461
-	iopolCmdSet        = 0x00000002
-	iopolTypeDisk      = 0
-	iopolScopeProcess  = 0
-	iopolDefault       = 0
-	iopolThrottle      = 3
+	sysGetattrlist       = 220
+	sysIopolicysys       = 322
+	sysProcInfo          = 336
+	sysProcRlimitControl = 446
+	sysGetattrlistbulk   = 461
+	iopolCmdSet          = 0x00000002
+	iopolTypeDisk        = 0
+	iopolScopeProcess    = 0
+	iopolDefault         = 0
+	iopolThrottle        = 3
 
-	// XNU SYS_PROC_INFO constants (<sys/proc_info.h> / <sys/resource.h>).
-	procInfoCallRusage = 9
-	rusageFlavorV4     = 4
+	// XNU SYS_PROC_INFO / proc_rlimit_control constants (<sys/proc_info.h> / <sys/resource.h>).
+	procInfoCallRusage      = 9
+	rusageFlavorV6          = 6
+	rlimitFootprintInterval = 0x4
+	footprintIntervalReset  = 0x1
 
 	// getattrlist object types (vtype in <sys/vnode.h>) and options (<sys/attr.h>).
 	vreg                 = 1
@@ -211,6 +220,7 @@ func RemoveXattr(path, name string) error {
 type FileIdentity struct {
 	ObjID     uint64      `json:"obj_id"`
 	GenCount  uint32      `json:"gen_count"`
+	Flags     uint32      `json:"flags,omitempty"`
 	Size      int64       `json:"size"`
 	AllocSize int64       `json:"alloc_size,omitempty"`
 	ModTime   time.Time   `json:"mod_time"`
@@ -218,6 +228,27 @@ type FileIdentity struct {
 	IsDir     bool        `json:"is_dir"`
 	IsSymlink bool        `json:"is_symlink,omitempty"`
 	IsRegular bool        `json:"is_regular,omitempty"`
+}
+
+// IsDataless reports whether the file has SF_DATALESS set (e.g. unmaterialized iCloud file).
+func (fi FileIdentity) IsDataless() bool {
+	return fi.Flags&FlagDataless != 0
+}
+
+// IsFirmlink reports whether the entry is an APFS firmlink (SF_FIRMLINK).
+func (fi FileIdentity) IsFirmlink() bool {
+	return fi.Flags&FlagFirmlink != 0
+}
+
+// IsSynthetic reports whether the entry carries any SF_SYNTHETIC flag.
+func (fi FileIdentity) IsSynthetic() bool {
+	return fi.Flags&FlagSynthetic != 0
+}
+
+// ShouldSkipScan reports whether workspace scanners should skip this entry
+// to avoid triggering iCloud hydration or traversing APFS firmlinks/synthetic paths.
+func (fi FileIdentity) ShouldSkipScan() bool {
+	return fi.IsDataless() || fi.IsFirmlink() || fi.IsSynthetic()
 }
 
 func fileModeFromAttr(objType, accessMask uint32) os.FileMode {
@@ -274,6 +305,7 @@ func StatIdentity(path string) (FileIdentity, error) {
 	//   ATTR_CMN_OBJID      (0x00000020) -> fsobj_id_t { uint32, uint32 } (8)
 	//   ATTR_CMN_MODTIME    (0x00000400) -> timespec { int64, int64 } (16)
 	//   ATTR_CMN_ACCESSMASK (0x00020000) -> uint32 (4)
+	//   ATTR_CMN_FLAGS      (0x00040000) -> uint32 (4)
 	//   ATTR_CMN_GEN_COUNT  (0x00080000) -> uint32 (4)
 	// FileAttr (canonical bit order):
 	//   ATTR_FILE_ALLOCSIZE  (0x00000004) -> int64 (8) [only present for regular files]
@@ -284,6 +316,7 @@ func StatIdentity(path string) (FileIdentity, error) {
 			unix.ATTR_CMN_OBJID |
 			unix.ATTR_CMN_MODTIME |
 			unix.ATTR_CMN_ACCESSMASK |
+			unix.ATTR_CMN_FLAGS |
 			unix.ATTR_CMN_GEN_COUNT,
 		FileAttr: unix.ATTR_FILE_ALLOCSIZE | unix.ATTR_FILE_DATALENGTH,
 	}
@@ -301,9 +334,9 @@ func StatIdentity(path string) (FileIdentity, error) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: %w", path, errno)
 	}
 
-	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + accessmask (4) + gencount (4) [+ allocsize (8) + datalength (8)]
+	// Layout: uint32 length (4) + objtype (4) + objid (8) + modtime (16) + accessmask (4) + flags (4) + gencount (4) [+ allocsize (8) + datalength (8)]
 	totalLen := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if totalLen < 40 || totalLen > len(buf) {
+	if totalLen < 44 || totalLen > len(buf) {
 		return FileIdentity{}, fmt.Errorf("xnu: getattrlist %s: unexpected length %d", path, totalLen)
 	}
 	objType := binary.LittleEndian.Uint32(buf[4:8])
@@ -311,20 +344,22 @@ func StatIdentity(path string) (FileIdentity, error) {
 	sec := int64(binary.LittleEndian.Uint64(buf[16:24]))
 	nsec := int64(binary.LittleEndian.Uint64(buf[24:32]))
 	accessMask := binary.LittleEndian.Uint32(buf[32:36])
-	genCount := binary.LittleEndian.Uint32(buf[36:40])
+	flags := binary.LittleEndian.Uint32(buf[36:40])
+	genCount := binary.LittleEndian.Uint32(buf[40:44])
 
 	fi := FileIdentity{
 		ObjID:     objID,
 		GenCount:  genCount,
+		Flags:     flags,
 		ModTime:   time.Unix(sec, nsec).UTC(),
 		Mode:      fileModeFromAttr(objType, accessMask),
 		IsDir:     objType == vdir,
 		IsSymlink: objType == vlnk,
 		IsRegular: objType == vreg,
 	}
-	if !fi.IsDir && totalLen >= 56 {
-		fi.AllocSize = int64(binary.LittleEndian.Uint64(buf[40:48]))
-		fi.Size = int64(binary.LittleEndian.Uint64(buf[48:56]))
+	if !fi.IsDir && totalLen >= 60 {
+		fi.AllocSize = int64(binary.LittleEndian.Uint64(buf[44:52]))
+		fi.Size = int64(binary.LittleEndian.Uint64(buf[52:60]))
 	}
 	return fi, nil
 }
@@ -338,6 +373,12 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 	}
 	defer func() { _ = unix.Close(fd) }()
 
+	return ReadDirIdentitiesFD(fd)
+}
+
+// ReadDirIdentitiesFD scans an already-opened directory file descriptor in batches
+// using XNU getattrlistbulk(2), enabling zero-TOCTOU dirfd-confined traversal.
+func ReadDirIdentitiesFD(fd int) ([]BulkEntry, error) {
 	// Canonical bit order for getattrlistbulk:
 	//   ATTR_CMN_RETURNED_ATTRS (0x80000000) -> attribute_set_t (20 bytes)
 	//   ATTR_CMN_NAME           (0x00000001) -> attrreference_t (8 bytes: int32 offset, uint32 len)
@@ -345,6 +386,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 	//   ATTR_CMN_OBJID          (0x00000020) -> uint64 (8 bytes)
 	//   ATTR_CMN_MODTIME        (0x00000400) -> timespec (16 bytes)
 	//   ATTR_CMN_ACCESSMASK     (0x00020000) -> uint32 (4 bytes)
+	//   ATTR_CMN_FLAGS          (0x00040000) -> uint32 (4 bytes)
 	//   ATTR_CMN_GEN_COUNT      (0x00080000) -> uint32 (4 bytes)
 	//   ATTR_FILE_ALLOCSIZE     (0x00000004) -> int64 (8 bytes, only if returned.FileAttr has it)
 	//   ATTR_FILE_DATALENGTH    (0x00000200) -> int64 (8 bytes, only if returned.FileAttr has it)
@@ -356,6 +398,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 			unix.ATTR_CMN_OBJID |
 			unix.ATTR_CMN_MODTIME |
 			unix.ATTR_CMN_ACCESSMASK |
+			unix.ATTR_CMN_FLAGS |
 			unix.ATTR_CMN_GEN_COUNT,
 		FileAttr: unix.ATTR_FILE_ALLOCSIZE | unix.ATTR_FILE_DATALENGTH,
 	}
@@ -374,7 +417,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 			0,
 		)
 		if errno != 0 {
-			return nil, fmt.Errorf("xnu: getattrlistbulk %s: %w", dir, errno)
+			return nil, fmt.Errorf("xnu: getattrlistbulk fd=%d: %w", fd, errno)
 		}
 		count := int(r1)
 		if count == 0 {
@@ -448,6 +491,12 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 				pos += 4
 			}
 
+			var flags uint32
+			if retCommon&unix.ATTR_CMN_FLAGS != 0 && pos+4 <= len(rec) {
+				flags = binary.LittleEndian.Uint32(rec[pos : pos+4])
+				pos += 4
+			}
+
 			var genCount uint32
 			if retCommon&unix.ATTR_CMN_GEN_COUNT != 0 && pos+4 <= len(rec) {
 				genCount = binary.LittleEndian.Uint32(rec[pos : pos+4])
@@ -473,6 +522,7 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 				Identity: FileIdentity{
 					ObjID:     objID,
 					GenCount:  genCount,
+					Flags:     flags,
 					Size:      size,
 					AllocSize: allocSize,
 					ModTime:   modTime,
@@ -489,12 +539,14 @@ func ReadDirIdentities(dir string) ([]BulkEntry, error) {
 }
 
 // ProcRusage captures Apple Silicon hardware-level process resource telemetry
-// from XNU proc_pid_rusage (rusage_info_v4).
+// from XNU proc_pid_rusage (rusage_info_v6).
 type ProcRusage struct {
 	UserTimeNs               uint64 `json:"user_time_ns"`
 	SystemTimeNs             uint64 `json:"system_time_ns"`
 	PhysFootprint            uint64 `json:"phys_footprint_bytes"`
 	LifetimeMaxPhysFootprint uint64 `json:"lifetime_max_phys_footprint_bytes"`
+	IntervalMaxPhysFootprint uint64 `json:"interval_max_phys_footprint_bytes,omitempty"`
+	NeuralFootprint          uint64 `json:"neural_footprint_bytes,omitempty"`
 	DiskReadBytes            uint64 `json:"disk_read_bytes"`
 	DiskWriteBytes           uint64 `json:"disk_write_bytes"`
 	Instructions             uint64 `json:"instructions,omitempty"`
@@ -502,54 +554,73 @@ type ProcRusage struct {
 	BilledEnergy             uint64 `json:"billed_energy_nj,omitempty"`
 }
 
-// rusageInfoV4 matches Darwin struct rusage_info_v4 (<sys/resource.h>, 296 bytes).
-type rusageInfoV4 struct {
-	UUID                      [16]byte
-	UserTime                  uint64
-	SystemTime                uint64
-	PkgIdleWkups              uint64
-	InterruptWkups            uint64
-	Pageins                   uint64
-	WiredSize                 uint64
-	ResidentSize              uint64
-	PhysFootprint             uint64
-	ProcStartAbstime          uint64
-	ProcExitAbstime           uint64
-	ChildUserTime             uint64
-	ChildSystemTime           uint64
-	ChildPkgIdleWkups         uint64
-	ChildInterruptWkups       uint64
-	ChildPageins              uint64
-	ChildElapsedAbstime       uint64
-	DiskIOBytesRead           uint64
-	DiskIOBytesWritten        uint64
-	CPUTimeQoSDefault         uint64
-	CPUTimeQoSMaintenance     uint64
-	CPUTimeQoSBackground      uint64
-	CPUTimeQoSUtility         uint64
-	CPUTimeQoSLegacy          uint64
-	CPUTimeQoSUserInitiated   uint64
-	CPUTimeQoSUserInteractive uint64
-	BilledSystemTime          uint64
-	ServicedSystemTime        uint64
-	LogicalWrites             uint64
-	LifetimeMaxPhysFootprint  uint64
-	Instructions              uint64
-	Cycles                    uint64
-	BilledEnergy              uint64
-	ServicedEnergy            uint64
-	IntervalMaxPhysFootprint  uint64
-	RunnableTime              uint64
+// rusageInfoV6 matches Darwin struct rusage_info_v6 (<sys/resource.h>, 464 bytes).
+// WHY: XNU proc_pid_rusage(RUSAGE_INFO_V6) copies the full 464-byte struct
+// including ri_conclave_footprint, ri_page_wait_time_mach, ri_page_cache_hits,
+// and ri_reserved[6]; omitting trailing fields causes stack corruption.
+type rusageInfoV6 struct {
+	UUID                       [16]byte
+	UserTime                   uint64
+	SystemTime                 uint64
+	PkgIdleWkups               uint64
+	InterruptWkups             uint64
+	Pageins                    uint64
+	WiredSize                  uint64
+	ResidentSize               uint64
+	PhysFootprint              uint64
+	ProcStartAbstime           uint64
+	ProcExitAbstime            uint64
+	ChildUserTime              uint64
+	ChildSystemTime            uint64
+	ChildPkgIdleWkups          uint64
+	ChildInterruptWkups        uint64
+	ChildPageins               uint64
+	ChildElapsedAbstime        uint64
+	DiskIOBytesRead            uint64
+	DiskIOBytesWritten         uint64
+	CPUTimeQoSDefault          uint64
+	CPUTimeQoSMaintenance      uint64
+	CPUTimeQoSBackground       uint64
+	CPUTimeQoSUtility          uint64
+	CPUTimeQoSLegacy           uint64
+	CPUTimeQoSUserInitiated    uint64
+	CPUTimeQoSUserInteractive  uint64
+	BilledSystemTime           uint64
+	ServicedSystemTime         uint64
+	LogicalWrites              uint64
+	LifetimeMaxPhysFootprint   uint64
+	Instructions               uint64
+	Cycles                     uint64
+	BilledEnergy               uint64
+	ServicedEnergy             uint64
+	IntervalMaxPhysFootprint   uint64
+	RunnableTime               uint64
+	Flags                      uint64
+	UserPtime                  uint64
+	SystemPtime                uint64
+	Pinstructions              uint64
+	Pcycles                    uint64
+	EnergyNJ                   uint64
+	PenergyNJ                  uint64
+	SecureTimeInSystem         uint64
+	SecurePtimeInSystem        uint64
+	NeuralFootprint            uint64
+	LifetimeMaxNeuralFootprint uint64
+	IntervalMaxNeuralFootprint uint64
+	ConclaveFootprint          uint64
+	PageWaitTimeMach           uint64
+	PageCacheHits              uint64
+	Reserved                   [6]uint64
 }
 
-// GetProcRusage queries XNU rusage_info_v4 for pid (use os.Getpid() for self).
+// GetProcRusage queries XNU rusage_info_v6 for pid (use os.Getpid() for self).
 func GetProcRusage(pid int) (ProcRusage, error) {
-	var raw rusageInfoV4
+	var raw rusageInfoV6
 	_, _, errno := unix.Syscall6(
 		sysProcInfo,
 		uintptr(procInfoCallRusage),
 		uintptr(pid),
-		uintptr(rusageFlavorV4),
+		uintptr(rusageFlavorV6),
 		0,
 		uintptr(unsafe.Pointer(&raw)),
 		unsafe.Sizeof(raw),
@@ -562,12 +633,35 @@ func GetProcRusage(pid int) (ProcRusage, error) {
 		SystemTimeNs:             raw.SystemTime,
 		PhysFootprint:            raw.PhysFootprint,
 		LifetimeMaxPhysFootprint: raw.LifetimeMaxPhysFootprint,
+		IntervalMaxPhysFootprint: raw.IntervalMaxPhysFootprint,
+		NeuralFootprint:          raw.NeuralFootprint,
 		DiskReadBytes:            raw.DiskIOBytesRead,
 		DiskWriteBytes:           raw.DiskIOBytesWritten,
 		Instructions:             raw.Instructions,
 		Cycles:                   raw.Cycles,
 		BilledEnergy:             raw.BilledEnergy,
 	}, nil
+}
+
+// ResetFootprintInterval resets the kernel's interval max phys_footprint counter
+// for pid (use <= 0 for current process) via proc_rlimit_control(RLIMIT_FOOTPRINT_INTERVAL).
+func ResetFootprintInterval(pid int) error {
+	target := pid
+	if target <= 0 {
+		target = -1
+	}
+	// WHY: XNU proc_rlimit_control expects FOOTPRINT_INTERVAL_RESET (0x1) passed
+	// directly as the pointer-sized arg value, not as a pointer to an integer.
+	_, _, errno := unix.Syscall(
+		sysProcRlimitControl,
+		uintptr(target),
+		uintptr(rlimitFootprintInterval),
+		uintptr(footprintIntervalReset),
+	)
+	if errno != 0 {
+		return fmt.Errorf("xnu: proc_rlimit_control(RLIMIT_FOOTPRINT_INTERVAL, pid=%d): %w", pid, errno)
+	}
+	return nil
 }
 
 // iopolParam matches Darwin struct _iopol_param_t for SYS_iopolicysys.

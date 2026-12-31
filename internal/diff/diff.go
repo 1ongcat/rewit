@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"rewit/internal/causal"
 	"rewit/internal/dag"
 	"rewit/internal/replay"
@@ -303,16 +305,28 @@ func toolKey(rec replay.ToolIO) string {
 const diffNoCacheThreshold = 64 * 1024
 
 func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry, error) {
+	if restore, err := xnu.ApplyScanIOPolicy(); err == nil {
+		defer restore()
+	}
+	rootFD, err := xnu.OpenDirConfined(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
 	entries := make(map[string]fileEntry)
 	matcher := snapshot.NewIgnoreMatcher(root, snapshot.Options{Ignore: extraIgnore})
-	var walk func(absDir, relPrefix string) error
-	walk = func(absDir, relPrefix string) error {
-		bulk, err := xnu.ReadDirIdentities(absDir)
+	var walk func(dirFD int, absDir, relPrefix string) error
+	walk = func(dirFD int, absDir, relPrefix string) error {
+		bulk, err := xnu.ReadDirIdentitiesFD(dirFD)
 		if err != nil {
 			return err
 		}
 		sort.Slice(bulk, func(i, j int) bool { return bulk[i].Name < bulk[j].Name })
 		for _, item := range bulk {
+			if item.Identity.ShouldSkipScan() {
+				continue
+			}
 			rel := item.Name
 			if relPrefix != "" {
 				rel = filepath.Join(relPrefix, item.Name)
@@ -323,7 +337,13 @@ func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry,
 			}
 			path := filepath.Join(absDir, item.Name)
 			if isDir {
-				if err := walk(path, rel); err != nil {
+				subFD, err := xnu.OpenAtBeneath(dirFD, item.Name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+				if err != nil {
+					return err
+				}
+				err = walk(subFD, path, rel)
+				_ = unix.Close(subFD)
+				if err != nil {
 					return err
 				}
 				continue
@@ -340,7 +360,7 @@ func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry,
 				}
 				continue
 			}
-			digest, size, err := hashFile(path, item.Identity.Size >= diffNoCacheThreshold)
+			digest, size, err := hashFileAt(dirFD, item.Name, item.Identity.Size >= diffNoCacheThreshold)
 			if err != nil {
 				return err
 			}
@@ -348,11 +368,11 @@ func walkDigest(root string, extraIgnore map[string]bool) (map[string]fileEntry,
 		}
 		return nil
 	}
-	return entries, walk(root, "")
+	return entries, walk(rootFD, root, "")
 }
 
-func hashFile(path string, noCache bool) (string, int64, error) {
-	f, err := os.Open(path)
+func hashFileAt(dirFD int, name string, noCache bool) (string, int64, error) {
+	f, err := xnu.OpenFileBeneath(dirFD, name, unix.O_RDONLY, 0)
 	if err != nil {
 		return "", 0, err
 	}
