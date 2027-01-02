@@ -17,6 +17,7 @@ import (
 	"rewit/internal/diff"
 	"rewit/internal/replay"
 	"rewit/internal/snapshot"
+	"rewit/internal/telemetry"
 	"rewit/internal/truth"
 	"rewit/internal/xnu"
 )
@@ -49,12 +50,13 @@ type VariantResult struct {
 
 // Report summarizes a parallel counterfactual matrix run.
 type Report struct {
-	Base             dag.StepNode           `json:"base"`
-	Results          []VariantResult        `json:"results"`
-	PromotedBranch   string                 `json:"promoted_branch,omitempty"`
-	Reconciled       *truth.ReconcileReport `json:"reconciled,omitempty"`
-	RubricComparison *diff.RubricComparison `json:"rubric_comparison,omitempty"`
-	CausalityDiff    *causal.CausalityDiff  `json:"causality_diff,omitempty"`
+	Base             dag.StepNode               `json:"base"`
+	Results          []VariantResult            `json:"results"`
+	PromotedBranch   string                     `json:"promoted_branch,omitempty"`
+	Reconciled       *truth.ReconcileReport     `json:"reconciled,omitempty"`
+	RubricComparison *diff.RubricComparison     `json:"rubric_comparison,omitempty"`
+	CausalityDiff    *causal.CausalityDiff      `json:"causality_diff,omitempty"`
+	Footprint        *telemetry.FootprintSample `json:"footprint,omitempty"`
 }
 
 // Options configures a counterfactual matrix execution.
@@ -112,6 +114,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		used[cand] = true
 		branchNames[i] = cand
 	}
+
+	// WHY: RLIMIT_FOOTPRINT_INTERVAL is process-wide, so bracket the whole
+	// matrix.Run call rather than concurrent runVariant goroutines.
+	fpScope, fpErr := telemetry.BeginFootprintInterval()
 
 	results := make([]VariantResult, len(opts.Variants))
 	var wg sync.WaitGroup
@@ -203,6 +209,12 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 				return rep, fmt.Errorf("matrix: reconcile truth: %w", err)
 			}
 			rep.Reconciled = &recRep
+		}
+	}
+
+	if fpErr == nil {
+		if sample, err := fpScope.End(); err == nil {
+			rep.Footprint = &sample
 		}
 	}
 
@@ -351,6 +363,10 @@ func RenderMarkdown(r Report) string {
 	}
 	if r.CausalityDiff != nil && r.CausalityDiff.FirstDivergence != nil {
 		fmt.Fprintf(&b, "- **First Divergence**: `%s` — %s\n", r.CausalityDiff.FirstDivergence.Kind, r.CausalityDiff.FirstDivergence.Summary)
+	}
+	if r.Footprint != nil {
+		fmt.Fprintf(&b, "- **Phys Footprint**: interval peak %d B, delta %+d B (lifetime max %d B)\n",
+			r.Footprint.IntervalMaxPhysFootprint, r.Footprint.DeltaBytes, r.Footprint.LifetimeMaxPhysFootprint)
 	}
 	b.WriteString("\n| Variant | Branch | Exit | Duration | Files (+/~/-) | Promoted |\n")
 	b.WriteString("| :--- | :--- | ---: | ---: | :---: | :---: |\n")

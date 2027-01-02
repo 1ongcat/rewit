@@ -5,10 +5,10 @@ default:
     @just --list
 
 fmt:
-    gofmt -w .
+    gofmt -w cmd internal
 
 fmt-check:
-    test -z "$(gofmt -l .)"
+    test -z "$(gofmt -l cmd internal)"
 
 vet:
     go vet ./...

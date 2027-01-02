@@ -70,6 +70,12 @@ func TestRun_ParallelVariantsAndPromoteAuto(t *testing.T) {
 	if rep.PromotedBranch != "try-win" {
 		t.Fatalf("expected PromotedBranch=try-win, got %q", rep.PromotedBranch)
 	}
+	if rep.Footprint == nil || rep.Footprint.IntervalMaxPhysFootprint == 0 {
+		t.Fatalf("expected non-nil Footprint telemetry with IntervalMaxPhysFootprint > 0, got %+v", rep.Footprint)
+	}
+	if rep.Footprint.LifetimeMaxPhysFootprint < rep.Footprint.IntervalMaxPhysFootprint {
+		t.Fatalf("expected LifetimeMaxPhysFootprint >= IntervalMaxPhysFootprint, got %+v", rep.Footprint)
+	}
 	if len(rep.Results) != 2 || rep.Results[0].ExitCode != 1 || rep.Results[1].ExitCode != 0 || !rep.Results[1].Promoted {
 		t.Fatalf("unexpected results: %+v", rep.Results)
 	}
@@ -84,7 +90,7 @@ func TestRun_ParallelVariantsAndPromoteAuto(t *testing.T) {
 	}
 
 	md := RenderMarkdown(rep)
-	if !strings.Contains(md, "# Rewit Counterfactual Matrix") || !strings.Contains(md, "| win |") {
+	if !strings.Contains(md, "# Rewit Counterfactual Matrix") || !strings.Contains(md, "| win |") || !strings.Contains(md, "Phys Footprint") {
 		t.Fatalf("unexpected markdown:\n%s", md)
 	}
 }
